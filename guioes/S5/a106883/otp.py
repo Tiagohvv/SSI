@@ -2,13 +2,8 @@ import sys
 import os
 import random
 
-def bad_prng(n):
-    random.seed(random.randbytes(2))
-    return random.randbytes(n)
-
-
 def generate_key(num_bytes, key_file):
-    key = bad_prng(num_bytes)
+    key = random.randbytes(num_bytes)
     with open(key_file, "wb") as f:
         f.write(key)
 
