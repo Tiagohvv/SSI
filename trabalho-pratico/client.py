@@ -2,6 +2,8 @@ import socket
 import threading
 import sys
 
+from utils.packets import LoginPacket, MessagePacket, SendMessagePacket, deserialize_packet, serialize_packet
+
 class Client:
     def __init__(self, host='127.0.0.1', port=5000):
         """
@@ -18,13 +20,13 @@ class Client:
         try:
             self.client_socket.connect((self.host, self.port))
             print(f"[OPEN] Connected to server at {self.host}:{self.port}")
-            
+
             receive_thread = threading.Thread(target=self.receive_messages)
-            receive_thread.daemon = True 
+            receive_thread.daemon = True
             receive_thread.start()
-            
+
             self.input_loop()
-            
+
         except ConnectionRefusedError:
             print("[-] Connection failed. Make sure the server is running.")
         finally:
@@ -40,12 +42,9 @@ class Client:
                 if not data:
                     print("\n[-] Server closed the connection.")
                     sys.exit(0)
-                
-                message = data.decode('utf-8')
-                
-                print(f"\n[Server] {message}")
-                print(">> ")
-                
+
+                self.handle_packet(data)
+
             except Exception as e:
                 print(f"\n[-] Disconnected: {e}")
                 sys.exit(0)
@@ -55,24 +54,46 @@ class Client:
         Main loop handling user input and dispatching commands.
         """
         print("Type your commands. Type 'quit' or 'exit' to disconnect.")
-        
+
         while True:
             try:
                 command = input(">> ")
-                
+                args = command.strip().split()
+
                 if not command.strip():
                     continue
-                    
+
                 if command.strip().lower() in ['exit', 'quit']:
                     print("Exiting...")
                     break
-                    
-                # Send raw command to the server
-                self.client_socket.send(command.encode('utf-8'))
-                
+
+                if command.strip().lower() == 'login':
+                  username = args[1] if len(args) > 1 else input("Username: ")
+                  # password = args[2] if len(args) > 2 else input("Password: ")
+                  packet = LoginPacket(username, "password")
+
+                  self.client_socket.send(serialize_packet(packet))
+                  continue
+
+                if command.strip().lower() == 'send':
+                  username = args[1] if len(args) > 1 else input("Recipient: ")
+                  message = " ".join(args[2:]) if len(args) > 2 else input("Message: ")
+                  packet = SendMessagePacket(username, message)
+
+                  self.client_socket.send(serialize_packet(packet))
+                  continue
+
             except KeyboardInterrupt:
                 print("\nExiting...")
                 break
+
+    def handle_packet(self, data):
+      # print(f"\n[Raw Data Received] {data}")
+      packet = deserialize_packet(data)
+      print(f"\n[Received Packet] Type: {type(packet).__name__}")
+      if isinstance(packet, MessagePacket):
+        print(f"[{packet.sender}]: {packet.message}")
+
 
 if __name__ == "__main__":
     client = Client()
