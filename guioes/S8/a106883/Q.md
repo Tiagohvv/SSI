@@ -1,0 +1,3 @@
+Q1: Não. Se K for comprometido, todas as chaves simétricas derivadas via KDF tornam-se vulneráveis, permitindo ao atacante decifrar o histórico dessa sessão específica, uma vez que o PFS apenas garante que a quebra das chaves de longa duração não comprometa as chaves da sessão.
+
+Q2: As chaves públicas de cada participante estão armazenadas nos seus respetivos Certificados Digitais (ficheiros .crt), que associam a chave à identidade do utilizador através da assinatura da Autoridade de Certificação (CA).
