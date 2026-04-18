@@ -15,6 +15,9 @@ class PacketType(Enum):
     STSClientHello = 9
     STSServerResponse = 10
     STSClientVerify = 11
+    EncryptedMessage = 12
+    GetCertificate = 13
+    PeerCertificate = 14
 
 
 def _encode_bytes(b: bytes) -> bytes:
@@ -27,7 +30,7 @@ def _decode_bytes(data: bytes, offset: int) -> tuple[bytes, int]:
     return data[offset : offset + length], offset + length
 
 
-# --- PACotes STS ---
+# --- Pacotes STS ---
 class STSClientHelloPacket:
     def __init__(self, client_dh_pub_bytes: bytes):
         self.client_dh_pub_bytes = client_dh_pub_bytes
@@ -160,6 +163,49 @@ class SendMessagePacket:
         return SendMessagePacket(recipient, message)
 
 
+class EncryptedMessagePacket:
+    def __init__(
+        self,
+        recipient: str,
+        transport_info: bytes,
+        signature: bytes,
+        sender_cert_bytes: bytes,
+        ciphertext: bytes,
+    ):
+        self.recipient = recipient
+        self.transport_info = transport_info
+        self.signature = signature
+        self.sender_cert_bytes = sender_cert_bytes
+        self.ciphertext = ciphertext
+
+    def serialize(self) -> bytes:
+        payload = b""
+        payload += len(self.recipient).to_bytes(1, byteorder="big")
+        payload += self.recipient.encode("utf-8")
+        payload += _encode_bytes(self.transport_info)
+        payload += _encode_bytes(self.signature)
+        payload += _encode_bytes(self.sender_cert_bytes)
+        payload += _encode_bytes(self.ciphertext)
+        return payload
+
+    @staticmethod
+    def deserialize(data: bytes):
+        print(f"Deserializing EncryptedMessagePacket with data length {len(data)}")
+        offset = 0
+        recipient_length = int.from_bytes(data[offset : offset + 1], byteorder="big")
+        offset += 1
+        recipient = data[offset : offset + recipient_length].decode("utf-8")
+        offset += recipient_length
+        transport_info, offset = _decode_bytes(data, offset)
+        signature, offset = _decode_bytes(data, offset)
+        sender_cert_bytes, offset = _decode_bytes(data, offset)
+        ciphertext, offset = _decode_bytes(data, offset)
+        print(f"DEBUG: Deserialized EncryptedMessagePacket: recipient={recipient}, transport_info_len={len(transport_info)}, signature_len={len(signature)}, sender_cert_len={len(sender_cert_bytes)}, ciphertext_len={len(ciphertext)}, ciphertext_preview={ciphertext[:20]}...")
+        return EncryptedMessagePacket(
+            recipient, transport_info, signature, sender_cert_bytes, ciphertext
+        )
+
+
 class MessagePacket:
     def __init__(self, sender: str, message: str):
         self.sender = sender
@@ -235,6 +281,46 @@ class CertificateResponsePacket:
         return CertificateResponsePacket(data)
 
 
+class GetCertificatePacket:
+    def __init__(self, username: str):
+        self.username = username
+
+    def serialize(self) -> bytes:
+        payload = b""
+        payload += len(self.username).to_bytes(1, byteorder="big")
+        payload += self.username.encode("utf-8")
+        return payload
+
+    @staticmethod
+    def deserialize(data: bytes):
+        username_length = int.from_bytes(data[0:1], byteorder="big")
+        username = data[1 : 1 + username_length].decode("utf-8")
+        return GetCertificatePacket(username)
+
+
+class PeerCertificatePacket:
+    def __init__(self, username: str, certificate_bytes: bytes):
+        self.username = username
+        self.certificate_bytes = certificate_bytes
+
+    def serialize(self) -> bytes:
+        payload = b""
+        payload += len(self.username).to_bytes(1, byteorder="big")
+        payload += self.username.encode("utf-8")
+        payload += _encode_bytes(self.certificate_bytes)
+        return payload
+
+    @staticmethod
+    def deserialize(data: bytes):
+        offset = 0
+        username_length = int.from_bytes(data[offset : offset + 1], byteorder="big")
+        offset += 1
+        username = data[offset : offset + username_length].decode("utf-8")
+        offset += username_length
+        cert_bytes, offset = _decode_bytes(data, offset)
+        return PeerCertificatePacket(username, cert_bytes)
+
+
 # --- CORE SER/DE ROUTERS ---
 def serialize_packet(packet) -> bytes:
     if isinstance(packet, RegisterPacket):
@@ -253,6 +339,12 @@ def serialize_packet(packet) -> bytes:
         pt = PacketType.CertificateRequest
     elif isinstance(packet, CertificateResponsePacket):
         pt = PacketType.CertificateResponse
+    elif isinstance(packet, EncryptedMessagePacket):
+        pt = PacketType.EncryptedMessage
+    elif isinstance(packet, GetCertificatePacket):
+        pt = PacketType.GetCertificate
+    elif isinstance(packet, PeerCertificatePacket):
+        pt = PacketType.PeerCertificate
     elif isinstance(packet, STSClientHelloPacket):
         pt = PacketType.STSClientHello
     elif isinstance(packet, STSServerResponsePacket):
@@ -266,33 +358,39 @@ def serialize_packet(packet) -> bytes:
 
 
 def deserialize_packet(data: bytes):
-    pt_val = data[0]
+    packet_type = data[0]
     payload = data[1:]
 
-    if pt_val == PacketType.Register.value:
+    if packet_type == PacketType.Register.value:
         return RegisterPacket.deserialize(payload)
-    elif pt_val == PacketType.Login.value:
+    elif packet_type == PacketType.Login.value:
         return LoginPacket.deserialize(payload)
-    elif pt_val == PacketType.SendMessage.value:
+    elif packet_type == PacketType.SendMessage.value:
         return SendMessagePacket.deserialize(payload)
-    elif pt_val == PacketType.MessagePacket.value:
+    elif packet_type == PacketType.MessagePacket.value:
         return MessagePacket.deserialize(payload)
-    elif pt_val == PacketType.ServerCertificate.value:
+    elif packet_type == PacketType.ServerCertificate.value:
         return ServerCertificatePacket.deserialize(payload)
-    elif pt_val == PacketType.SessionKeyExchange.value:
+    elif packet_type == PacketType.SessionKeyExchange.value:
         return SessionKeyExchangePacket.deserialize(payload)
-    elif pt_val == PacketType.CertificateRequest.value:
+    elif packet_type == PacketType.CertificateRequest.value:
         return CertificateRequestPacket.deserialize(payload)
-    elif pt_val == PacketType.CertificateResponse.value:
+    elif packet_type == PacketType.CertificateResponse.value:
         return CertificateResponsePacket.deserialize(payload)
-    elif pt_val == PacketType.STSClientHello.value:
+    elif packet_type == PacketType.STSClientHello.value:
         return STSClientHelloPacket.deserialize(payload)
-    elif pt_val == PacketType.STSServerResponse.value:
+    elif packet_type == PacketType.STSServerResponse.value:
         return STSServerResponsePacket.deserialize(payload)
-    elif pt_val == PacketType.STSClientVerify.value:
+    elif packet_type == PacketType.STSClientVerify.value:
         return STSClientVerifyPacket.deserialize(payload)
+    elif packet_type == PacketType.EncryptedMessage.value:
+        return EncryptedMessagePacket.deserialize(payload)
+    elif packet_type == PacketType.GetCertificate.value:
+        return GetCertificatePacket.deserialize(payload)
+    elif packet_type == PacketType.PeerCertificate.value:
+        return PeerCertificatePacket.deserialize(payload)
     else:
-        raise ValueError(f"Unknown packet type {pt_val}")
+        raise ValueError(f"Unknown packet type {packet_type}")
 
 
 # --- Networking Helpers ---
