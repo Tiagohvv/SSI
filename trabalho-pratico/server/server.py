@@ -149,14 +149,10 @@ class Server:
 
                         # Branch on server private-key type and sign appropriately
             priv = self.private_key
-            if isinstance(priv, rsa.RSAPrivateKey):
+            if isinstance(priv, ec.EllipticCurvePrivateKey):
                 signature_server = priv.sign(
                     data_to_sign,
-                    padding.PSS(
-                        mgf=padding.MGF1(hashes.SHA256()),
-                        salt_length=padding.PSS.MAX_LENGTH,
-                    ),
-                    hashes.SHA256(),
+                    ec.ECDSA(hashes.SHA256())
                 )
             else:
                 print("[-] Handshake Failed: server private key cannot produce signatures.")
@@ -291,7 +287,7 @@ class Server:
 
             # Sign with CA key, choosing parameters based on CA key type
             ca_priv = self.ca_key
-            if isinstance(ca_priv, rsa.RSAPrivateKey) or isinstance(
+            if isinstance(
                 ca_priv, ec.EllipticCurvePrivateKey
             ):
                 cert = cert_builder.sign(ca_priv, hashes.SHA256())
