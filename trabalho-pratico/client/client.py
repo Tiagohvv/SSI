@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives import serialization, hashes
 from cryptography.hazmat.primitives.asymmetric import padding, ec, rsa
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePrivateKey
 
 from utils.packets import (
     LoginPacket,
@@ -248,6 +249,10 @@ class Client:
                     print("\n[-] Server closed the connection.")
                     os._exit(0)
 
+                # show derived key in debug (do not log raw keys in production!)
+                if self.fernet:
+                    print(f"\n[*] Derived session key (base64): {base64.urlsafe_b64encode(self.fernet._signing_key + self.fernet._encryption_key).decode()}")
+
                 # Decrypt
                 if self.fernet:
                     data = self.fernet.decrypt(data)
@@ -354,10 +359,11 @@ class Client:
                 # Decrypt based on transport type
                 # Ephemeral EC ECDH
                 eph_pub = serialization.load_pem_public_key(packet.transport_info)
-                if not isinstance(self.client_priv_key, ec.EllipticCurvePrivateKey):
-                    raise ValueError("Client private key not EC, cannot perform ECDH")
+                if not isinstance(self.client_priv_key, ec.EllipticCurvePrivateKey) or not isinstance(eph_pub, ec.EllipticCurvePublicKey):
+                    raise ValueError("Client private key or Server public key not EC, cannot perform ECDH")
                 shared = self.client_priv_key.exchange(ec.ECDH(), eph_pub)
                 derived = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b"e2ee").derive(shared)
+                print(f"[*] Derived E2EE key for message for {packet.recipient} (base64): {base64.urlsafe_b64encode(derived).decode()}")
                 f = Fernet(base64.urlsafe_b64encode(derived))
                 plaintext = f.decrypt(packet.ciphertext).decode()
 

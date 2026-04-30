@@ -248,7 +248,7 @@ class Server:
         elif isinstance(packet, GetCertificatePacket):
             # Return peer certificate if available
             target = self.find_client(packet.username)
-            if target and hasattr(target, "cert_bytes"):
+            if target and target.cert_bytes:
                 client_instance.send_packet(PeerCertificatePacket(packet.username, target.cert_bytes))
             else:
                 # Send empty payload to indicate not found
