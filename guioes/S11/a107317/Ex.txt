@@ -1,0 +1,70 @@
+Exercício 1:
+
+Comando: gcc -o vuln vuln.c -fno-stack-protector -z execstack -no-pie -g
+
+Explicação das flags:
+-fno-stack-protector: Desativa Stack Canaries, permitindo sobrescrever o endereço de retorno sem deteção.
+-z execstack: Torna a stack executável, permitindo a execução de shellcode injetado.
+-no-pie: Desativa a aleatorização do executável (PIE), fixando endereços de funções como a secret_function.
+-g: Adiciona símbolos de depuração para facilitar o uso de ferramentas como o GDB.
+
+Exercício 2:
+1. Endereço do buffer: 0x7fffffffe180
+2. Endereço do return address (RIP): 0x7fffffffe1c8
+3. Distância: 72 bytes (0x7fffffffe1c8 - 0x7fffffffe180 = 0x48). Inclui 64 bytes do buffer e 8 bytes do RBP.
+4. Endereço da secret_function: 0x4011b6
+
+Exercício 3:
+Payload: 72 bytes de padding + "\xb6\x11\x40" (Little-endian).
+Comando: ./vuln "$(python3 exploit.py)"
+
+Output:
+[*] process_input return address is on the stack.
+[*] Buffer is at:         0x7fffffffe180
+[*] secret_function is at: 0x4011b6
+[*] You entered: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA�@
+
+[!] ACCESS GRANTED: you reached the secret function!
+[!] In a real exploit, this could be arbitrary code execution.
+
+Exercício 4:
+1. Flag: -z execstack -no-pie -g
+- Resultado: Erro "*** stack smashing detected ***"
+- Explicação: O Stack Canary deteta a corrupção da stack e termina o programa.
+2. Flag: -fno-stack-protector -z execstack -g
+- Resultado: Segmentation fault
+- Explicação: O PIE/ASLR aleatoriza o endereço da secret_function, invalidando o endereço fixo usado.
+3. Flag: -g
+- Resultado: Erro "*** stack smashing detected ***"
+- Explicação: Mitigações padrão (Canary, PIE, NX) impedem o overflow e a execução na stack.
+
+Exercício 6:
+
+1. Avisos do compilador:
+O compilador produziu o seguinte aviso:
+'''
+fmtvuln.c: In function ‘process_input’:
+fmtvuln.c:10:5: warning: format not a string literal and no format arguments [-Wformat-security]
+   10 |     printf(input);             /* CWE-134: user input used as format string */
+      |     ^~~~~~
+'''
+Esta mensagem indica que a função printf está a ser chamada com uma variável (input) diretamente como string de formato, em vez de uma string literal constante. Isto é uma vulnerabilidade de "Format String" (CWE-134), pois permite que um atacante insira especificadores de formato (como %x ou %n) no input para ler ou escrever na memória do programa.
+
+2. Comportamento com entrada normal:
+Ao compilar sem as flags de aviso e executar com "Hello, world", o programa comporta-se normalmente, imprimindo a string conforme esperado. Isto demonstra que a vulnerabilidade pode passar despercebida se apenas forem realizados testes funcionais básicos com entradas benignas.
+
+Utilidade dos avisos do compilador:
+Os avisos do compilador são uma ferramenta de análise estática útil porque são integrados no fluxo de desenvolvimento e permitem detetar erros comuns de segurança de forma imediata e sem custo adicional. No entanto, não são suficientes porque:
+- Só detetam casos simples onde a string de formato é passada diretamente como um argumento não literal.
+- Podem falhar em detetar a vulnerabilidade se a string de formato for manipulada ou passada através de várias camadas de funções onde o compilador perde o rastro da origem do dado.
+- Dependem de flags específicas que o programador pode esquecer-se de ativar.
+- Não substituem uma análise de segurança profunda ou testes de penetração dinâmicos.
+
+Exercício 7:
+**Input:** `"%p %p %p %p %p %p %p %p %p %p"`
+
+1. **Observação:** Ao contrário de uma execução normal, o programa interpreta o input como comandos de formatação, imprimindo valores da stack e registos (ex: `0xcafebabe`, `0x7fff...`). Isto constitui uma fuga de informação (Memory Leak).
+2. **Mecanismo:** O `printf` é uma função variádica que determina o número de argumentos a ler através da string de formato. Como não foram passados argumentos reais, o `printf` lê os valores que residem nos registos e na stack seguindo a convenção de chamada (ABI), sem validar se estes pertencem à chamada atual.
+3. **Diferença (%x vs %p):**
+   - **`%x`**: Imprime valores de 32 bits. Pode truncar endereços em sistemas de 64 bits.
+   - **`%p`**: Imprime o ponteiro completo (64 bits) com prefixo `0x`. É o mais adequado para processos de 64 bits para garantir a integridade da leitura de endereços de memória.
