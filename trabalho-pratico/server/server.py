@@ -1,27 +1,32 @@
 # server.py
-import socket
-import threading
-import sys
-import datetime
 import base64
-from cryptography import x509
-from cryptography.hazmat.primitives import serialization, hashes
-from cryptography.hazmat.primitives.asymmetric import padding, ec
-from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-from cryptography.fernet import Fernet
+import datetime
+import socket
+import sys
+import threading
 
-from .client_instance import ClientInstance
+from cryptography import x509
+from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
 from utils.packets import (
-    LoginPacket,
-    SendMessagePacket,
-    STSClientHelloPacket,
-    STSServerResponsePacket,
-    STSClientVerifyPacket,
     CertificateRequestPacket,
     CertificateResponsePacket,
+    LoginPacket,
+    SendMessagePacket,
+    EncryptedMessagePacket,
+    GetCertificatePacket,
+    PeerCertificatePacket,
+    STSClientHelloPacket,
+    STSClientVerifyPacket,
+    STSServerResponsePacket,
     deserialize_packet,
     recv_framed_data,
 )
+
+from .client_instance import ClientInstance
 from .database import Database
 
 
@@ -34,6 +39,7 @@ class Server:
 
         self.clients: list[ClientInstance] = []
         self.database = Database()
+        self.offline_messages: dict[str, list] = {}
         self.load_certificates()
 
     def load_certificates(self):
@@ -73,7 +79,7 @@ class Server:
         finally:
             self.server_socket.close()
 
-    def handle_client(self, client_instance):
+    def handle_client(self, client_instance: ClientInstance):
         try:
             if not self.perform_handshake(client_instance):
                 return
@@ -126,6 +132,12 @@ class Server:
 
             # 3. Calcular a chave partilhada (HKDF)
             client_dh_pub = serialization.load_pem_public_key(client_dh_pub_bytes)
+
+            # Ensure the client's DH public key is an EC key before using it for ECDH
+            if not isinstance(client_dh_pub, ec.EllipticCurvePublicKey):
+                print("[-] Handshake falhou: client DH public key is not an EC public key.")
+                return False
+
             shared_secret = server_dh_private.exchange(ec.ECDH(), client_dh_pub)
 
             derived_key = HKDF(
@@ -134,14 +146,18 @@ class Server:
 
             # 4. Assinar (DH_Servidor + DH_Cliente) com a chave RSA do Servidor
             data_to_sign = server_dh_pub_bytes + client_dh_pub_bytes
-            signature_server = self.private_key.sign(
-                data_to_sign,
-                padding.PSS(
-                    mgf=padding.MGF1(hashes.SHA256()),
-                    salt_length=padding.PSS.MAX_LENGTH,
-                ),
-                hashes.SHA256(),
-            )
+
+                        # Branch on server private-key type and sign appropriately
+            priv = self.private_key
+            if isinstance(priv, ec.EllipticCurvePrivateKey):
+                signature_server = priv.sign(
+                    data_to_sign,
+                    ec.ECDSA(hashes.SHA256())
+                )
+            else:
+                print("[-] Handshake Failed: server private key cannot produce signatures.")
+                return False
+
 
             # 5. Enviar Msg 2: (DH_Servidor, Cert_Servidor, Assinatura) [Em modo CLEAR, sem Fernet ainda]
             client_instance.send_packet(
@@ -173,15 +189,24 @@ class Server:
                 client_dh_pub_bytes + server_dh_pub_bytes
             )  # A ordem que o cliente usou
 
-            client_cert.public_key().verify(
-                verify_packet.signature,
-                data_to_verify,
-                padding.PSS(
-                    mgf=padding.MGF1(hashes.SHA256()),
-                    salt_length=padding.PSS.MAX_LENGTH,
-                ),
-                hashes.SHA256(),
-            )
+            client_pub_key = client_cert.public_key()
+
+            # Store client's public key and cert bytes for later distribution
+            client_instance.public_key = client_pub_key
+            client_instance.cert_bytes = verify_packet.cert_bytes
+
+            # Branch on the public key type for correct verify API and parameters
+            if isinstance(client_pub_key, ec.EllipticCurvePublicKey):
+                client_pub_key.verify(
+                    verify_packet.signature,
+                    bytes(data_to_verify),
+                    ec.ECDSA(hashes.SHA256())
+                )
+            else:
+                raise ValueError("Client certificate uses an unsupported key type for verification.")
+
+
+            print(f"[+] Client {client_instance.client_id} authenticated successfully.")
 
             print(
                 f"[+] STS Secure Session Established with {client_instance.client_id}!"
@@ -199,13 +224,35 @@ class Server:
             print(f"[{client_instance.client_id}] Login: {packet.username}")
             client_instance.username = packet.username
             # TODO: Verify password with database
+            # Deliver any offline encrypted messages for this user
+            if packet.username in self.offline_messages:
+                for msg in self.offline_messages.pop(packet.username):
+                    client_instance.send_packet(msg)
 
         elif isinstance(packet, SendMessagePacket):
             recipient = self.find_client(packet.recipient)
             if recipient:
+                print(packet.message)
                 recipient.send_message(
                     client_instance.username or "Unknown", packet.message
                 )
+
+        elif isinstance(packet, EncryptedMessagePacket):
+            # Route opaque encrypted packet to recipient; store offline if not connected
+            recipient = self.find_client(packet.recipient)
+            if recipient:
+                recipient.send_packet(packet)
+            else:
+                self.offline_messages.setdefault(packet.recipient, []).append(packet)
+
+        elif isinstance(packet, GetCertificatePacket):
+            # Return peer certificate if available
+            target = self.find_client(packet.username)
+            if target and target.cert_bytes:
+                client_instance.send_packet(PeerCertificatePacket(packet.username, target.cert_bytes))
+            else:
+                # Send empty payload to indicate not found
+                client_instance.send_packet(PeerCertificatePacket(packet.username, b""))
 
         elif isinstance(packet, CertificateRequestPacket):
             self.handle_csr(client_instance, packet)
@@ -224,18 +271,28 @@ class Server:
                 ]
             )
 
-            cert = (
+            print(f"Is rsa CSR: {isinstance(csr.public_key(), rsa.RSAPublicKey)}")
+
+            cert_builder = (
                 x509.CertificateBuilder()
                 .subject_name(subject)
                 .issuer_name(self.ca_cert.subject)
                 .public_key(csr.public_key())
                 .serial_number(x509.random_serial_number())
-                .not_valid_before(datetime.datetime.utcnow())
+                .not_valid_before(datetime.datetime.now(datetime.timezone.utc))
                 .not_valid_after(
-                    datetime.datetime.utcnow() + datetime.timedelta(days=365)
+                    datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=365)
                 )
-                .sign(self.ca_key, hashes.SHA256())
             )
+
+            # Sign with CA key, choosing parameters based on CA key type
+            ca_priv = self.ca_key
+            if isinstance(
+                ca_priv, ec.EllipticCurvePrivateKey
+            ):
+                cert = cert_builder.sign(ca_priv, hashes.SHA256())
+            else:
+                raise ValueError("CA private key has unsupported type for signing certificates.")
 
             cert_pem = cert.public_bytes(serialization.Encoding.PEM)
             client_instance.send_packet(CertificateResponsePacket(cert_pem))

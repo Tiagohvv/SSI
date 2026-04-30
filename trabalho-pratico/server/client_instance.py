@@ -9,6 +9,7 @@ class ClientInstance:
         self.username: Optional[str] = None
         self.fernet = None  # If set, encryption is enabled
         self.public_key = None
+        self.cert_bytes: Optional[bytes] = None
         self.server_dh_private = None  # Guarda temporariamente a chave ECSDH Efémera
 
     def send_packet(self, packet):

@@ -3,7 +3,7 @@ import ipaddress
 from cryptography import x509
 from cryptography.x509.oid import NameOID
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import rsa, ec
 
 # --- Configuration ---
 CA_KEY_FILE = "server/root_ca.key"
@@ -19,10 +19,11 @@ SERVER_IP = "127.0.0.1"  # The IP the client acts on
 
 def generate_private_key():
     """Generates an RSA private key (2048 bits)."""
-    return rsa.generate_private_key(
-        public_exponent=65537,
-        key_size=2048,
-    )
+    # return rsa.generate_private_key(
+    #     public_exponent=65537,
+    #     key_size=2048,
+    # )
+    return ec.generate_private_key(ec.SECP256R1())
 
 
 def save_private_key(key, filename):
