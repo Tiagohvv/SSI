@@ -1,5 +1,5 @@
 from typing import Optional
-from utils.packets import MessagePacket, serialize_packet, send_framed_data
+from utils.packets import serialize_packet, send_framed_data
 
 
 class ClientInstance:
@@ -27,7 +27,3 @@ class ClientInstance:
             print(
                 f"[-] Failed to send packet to {self.username or self.client_id}: {e}"
             )
-
-    def send_message(self, sender: str, message: str):
-        packet = MessagePacket(sender, message)
-        self.send_packet(packet)

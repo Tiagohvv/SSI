@@ -15,13 +15,17 @@ from utils.packets import (
     CertificateRequestPacket,
     CertificateResponsePacket,
     LoginPacket,
-    SendMessagePacket,
     EncryptedMessagePacket,
     GetCertificatePacket,
     PeerCertificatePacket,
     STSClientHelloPacket,
     STSClientVerifyPacket,
     STSServerResponsePacket,
+    UploadPrekeysPacket,
+    FetchPrekeyBundlePacket,
+    PrekeyBundlePacket,
+    PrekeyRequestPacket,
+    MAX_OPKS,
     deserialize_packet,
     recv_framed_data,
 )
@@ -40,6 +44,12 @@ class Server:
         self.clients: list[ClientInstance] = []
         self.database = Database()
         self.offline_messages: dict[str, list] = {}
+        
+        self.private_key = None
+        self.certificate_bytes = None
+        self.ca_key = None
+        self.ca_cert = None
+        
         self.load_certificates()
 
     def load_certificates(self):
@@ -175,7 +185,7 @@ class Server:
                 return False
 
             clear_data = client_instance.fernet.decrypt(enc_data)
-            verify_packet = deserialize_packet(clear_data)
+            verify_packet = deserialize_packet(clear_data, debug=True)
 
             if not isinstance(verify_packet, STSClientVerifyPacket):
                 return False
@@ -218,40 +228,112 @@ class Server:
             return False
 
     def handle_packet(self, client_instance, packet_bytes):
-        packet = deserialize_packet(packet_bytes)
+        packet = deserialize_packet(packet_bytes, debug=True)
 
         if isinstance(packet, LoginPacket):
             print(f"[{client_instance.client_id}] Login: {packet.username}")
+            
+            user_id = self.database.get_user_id(packet.username)
+            if not user_id:
+                print(f"[*] Registando novo utilizador: {packet.username}")
+                self.database.register_user(packet.username, packet.password)
+            else:
+                # Verificar se a password coincide com o hash na DB
+                if not self.database.authenticate_user(packet.username, packet.password):
+                    print(f"[-] Password incorreta para {packet.username}")
+                    client_instance.client_socket.close()
+                    return
+            
             client_instance.username = packet.username
-            # TODO: Verify password with database
+            
+            # Guardar/Atualizar o certificado na BD (recebido durante o handshake STS)
+            if client_instance.cert_bytes:
+                self.database.save_user_certificate(packet.username, client_instance.cert_bytes)
+            
+            # Verificar stock de OPKs e pedir mais se necessário
+            count = self.database.get_opk_count(packet.username)
+            if count < MAX_OPKS:
+                print(f"[*] Stock baixo para {packet.username} ({count}/{MAX_OPKS}). Pedindo mais...")
+                client_instance.send_packet(PrekeyRequestPacket(MAX_OPKS - count))
+
             # Deliver any offline encrypted messages for this user
             if packet.username in self.offline_messages:
                 for msg in self.offline_messages.pop(packet.username):
                     client_instance.send_packet(msg)
 
-        elif isinstance(packet, SendMessagePacket):
-            recipient = self.find_client(packet.recipient)
-            if recipient:
-                print(packet.message)
-                recipient.send_message(
-                    client_instance.username or "Unknown", packet.message
-                )
-
         elif isinstance(packet, EncryptedMessagePacket):
             # Route opaque encrypted packet to recipient; store offline if not connected
+            mode = "4 chaves (X3DH Full + OPK)" if packet.used_opk_bytes else "3 chaves (X3DH Lite - No OPK)"
+            print(f"[*] Encrypted message to {packet.recipient} [Mode: {mode}]")
+
             recipient = self.find_client(packet.recipient)
             if recipient:
                 recipient.send_packet(packet)
             else:
                 self.offline_messages.setdefault(packet.recipient, []).append(packet)
 
-        elif isinstance(packet, GetCertificatePacket):
-            # Return peer certificate if available
-            target = self.find_client(packet.username)
-            if target and target.cert_bytes:
-                client_instance.send_packet(PeerCertificatePacket(packet.username, target.cert_bytes))
+        elif isinstance(packet, UploadPrekeysPacket):
+            if client_instance.username:
+                # Extrair a Chave Pública do Certificado do Cliente para usar como Identity Key (IK)
+                try:
+                    client_cert = x509.load_pem_x509_certificate(client_instance.cert_bytes)
+                    ik_pub_key = client_cert.public_key()
+                    ik_bytes = ik_pub_key.public_bytes(
+                        encoding=serialization.Encoding.PEM,
+                        format=serialization.PublicFormat.SubjectPublicKeyInfo
+                    )
+                    
+                    success = self.database.update_prekeys(
+                        client_instance.username, 
+                        ik_bytes, 
+                        packet.spk_bytes, 
+                        packet.spk_signature, 
+                        packet.opks_bytes
+                    )
+                    if success:
+                        print(f"[+] {client_instance.username} prekeys updated.")
+                except Exception as e:
+                    print(f"[-] Erro ao processar Identity Key de {client_instance.username}: {e}")
+
+        elif isinstance(packet, FetchPrekeyBundlePacket):
+            print(f"[*] {client_instance.username} fetching prekey bundle for {packet.username}...")
+            bundle = self.database.get_prekey_bundle(packet.username)
+            if bundle:
+                bundle_packet = PrekeyBundlePacket(
+                    packet.username,
+                    bundle["ik_bytes"],
+                    bundle["spk_bytes"],
+                    bundle["spk_signature"],
+                    bundle["opk_bytes"]
+                )
+                client_instance.send_packet(bundle_packet)
+                
+                # Se o stock de OPKs do destinatário estiver baixo, avisá-lo (se estiver online)
+                remaining = self.database.get_opk_count(packet.username)
+                if remaining < (MAX_OPKS):
+                    target = self.find_client(packet.username)
+                    if target:
+                        print(f"[*] Stock em queda para {packet.username} ({remaining}). Pedindo reposição...")
+                        target.send_packet(PrekeyRequestPacket(MAX_OPKS - remaining))
             else:
-                # Send empty payload to indicate not found
+                print(f"[-] Prekey bundle not found for {packet.username}")
+                client_instance.send_packet(PrekeyBundlePacket(packet.username, b"", b"", b"", None))
+
+        elif isinstance(packet, GetCertificatePacket):
+            # Tentar encontrar online
+            target = self.find_client(packet.username)
+            cert_bytes = None
+            
+            if target and target.cert_bytes:
+                cert_bytes = target.cert_bytes
+            else:
+                # Se não estiver online, tentar na Base de Dados
+                cert_bytes = self.database.get_user_certificate(packet.username)
+            
+            if cert_bytes:
+                client_instance.send_packet(PeerCertificatePacket(packet.username, cert_bytes))
+            else:
+                # Não encontrado
                 client_instance.send_packet(PeerCertificatePacket(packet.username, b""))
 
         elif isinstance(packet, CertificateRequestPacket):
@@ -296,6 +378,11 @@ class Server:
 
             cert_pem = cert.public_bytes(serialization.Encoding.PEM)
             client_instance.send_packet(CertificateResponsePacket(cert_pem))
+            
+            # Guardar o certificado na BD para permitir consultas offline
+            if client_instance.username:
+                self.database.save_user_certificate(client_instance.username, cert_pem)
+                
             print(f"[+] Certificate issued to {client_instance.username}")
 
         except Exception as e:

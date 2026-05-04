@@ -1,12 +1,11 @@
 from enum import Enum
 import socket
 
+MAX_OPKS = 10
 
 class PacketType(Enum):
     Register = 0
     Login = 1
-    SendMessage = 2
-    MessagePacket = 3
     ServerCertificate = 4
     SessionKeyExchange = 5
     CSRRequest = 6
@@ -18,6 +17,10 @@ class PacketType(Enum):
     EncryptedMessage = 12
     GetCertificate = 13
     PeerCertificate = 14
+    UploadPrekeys = 15
+    FetchPrekeyBundle = 16
+    PrekeyBundle = 17
+    PrekeyRequest = 18
 
 
 def _encode_bytes(b: bytes) -> bytes:
@@ -29,6 +32,41 @@ def _decode_bytes(data: bytes, offset: int) -> tuple[bytes, int]:
     offset += 4
     return data[offset : offset + length], offset + length
 
+
+# --- Pacotes de Autenticação ---
+class RegisterPacket:
+    def __init__(self, username, password):
+        self.username = username
+        self.password = password
+
+    def serialize(self) -> bytes:
+        payload = _encode_bytes(self.username.encode("utf-8"))
+        payload += _encode_bytes(self.password.encode("utf-8"))
+        return payload
+
+    @staticmethod
+    def deserialize(data: bytes):
+        offset = 0
+        u, offset = _decode_bytes(data, offset)
+        p, offset = _decode_bytes(data, offset)
+        return RegisterPacket(u.decode("utf-8"), p.decode("utf-8"))
+
+class LoginPacket:
+    def __init__(self, username, password):
+        self.username = username
+        self.password = password
+
+    def serialize(self) -> bytes:
+        payload = _encode_bytes(self.username.encode("utf-8"))
+        payload += _encode_bytes(self.password.encode("utf-8"))
+        return payload
+
+    @staticmethod
+    def deserialize(data: bytes):
+        offset = 0
+        u, offset = _decode_bytes(data, offset)
+        p, offset = _decode_bytes(data, offset)
+        return LoginPacket(u.decode("utf-8"), p.decode("utf-8"))
 
 # --- Pacotes STS ---
 class STSClientHelloPacket:
@@ -167,42 +205,59 @@ class EncryptedMessagePacket:
     def __init__(
         self,
         recipient: str,
-        transport_info: bytes,
+        ek_a_bytes: bytes,
         signature: bytes,
         sender_cert_bytes: bytes,
         ciphertext: bytes,
+        used_opk_bytes: bytes | None = None,
     ):
         self.recipient = recipient
-        self.transport_info = transport_info
+        self.ek_a_bytes = ek_a_bytes
         self.signature = signature
         self.sender_cert_bytes = sender_cert_bytes
         self.ciphertext = ciphertext
+        self.used_opk_bytes = used_opk_bytes
 
     def serialize(self) -> bytes:
         payload = b""
         payload += len(self.recipient).to_bytes(1, byteorder="big")
         payload += self.recipient.encode("utf-8")
-        payload += _encode_bytes(self.transport_info)
+        payload += _encode_bytes(self.ek_a_bytes)
         payload += _encode_bytes(self.signature)
         payload += _encode_bytes(self.sender_cert_bytes)
         payload += _encode_bytes(self.ciphertext)
+        if self.used_opk_bytes:
+            payload += b"\x01"
+            payload += _encode_bytes(self.used_opk_bytes)
+        else:
+            payload += b"\x00"
         return payload
 
     @staticmethod
-    def deserialize(data: bytes):
-        print(f"Deserializing EncryptedMessagePacket with data length {len(data)}")
+    def deserialize(data: bytes, debug: bool = False):
+        if debug:
+            print(f"Deserializing EncryptedMessagePacket with data length {len(data)}")
         offset = 0
         recipient_length = int.from_bytes(data[offset : offset + 1], byteorder="big")
         offset += 1
         recipient = data[offset : offset + recipient_length].decode("utf-8")
         offset += recipient_length
-        transport_info, offset = _decode_bytes(data, offset)
+        ek_a_bytes, offset = _decode_bytes(data, offset)
         signature, offset = _decode_bytes(data, offset)
         sender_cert_bytes, offset = _decode_bytes(data, offset)
         ciphertext, offset = _decode_bytes(data, offset)
-        print(f"DEBUG: Deserialized EncryptedMessagePacket: recipient={recipient}, transport_info_len={len(transport_info)}, signature_len={len(signature)}, sender_cert_len={len(sender_cert_bytes)}, ciphertext_len={len(ciphertext)}, ciphertext_preview={ciphertext[:20]}...")
+        
+        has_opk = data[offset] == 1
+        offset += 1
+        used_opk_bytes = None
+        if has_opk:
+            used_opk_bytes, offset = _decode_bytes(data, offset)
+
+        if debug:
+            print(f"DEBUG: Deserialized EncryptedMessagePacket: recipient={recipient}, ek_a_len={len(ek_a_bytes)}, signature_len={len(signature)}, sender_cert_len={len(sender_cert_bytes)}, ciphertext_len={len(ciphertext)}")
+        
         return EncryptedMessagePacket(
-            recipient, transport_info, signature, sender_cert_bytes, ciphertext
+            recipient, ek_a_bytes, signature, sender_cert_bytes, ciphertext, used_opk_bytes
         )
 
 
@@ -321,16 +376,110 @@ class PeerCertificatePacket:
         return PeerCertificatePacket(username, cert_bytes)
 
 
-# --- CORE SER/DE ROUTERS ---
+class UploadPrekeysPacket:
+    def __init__(self, spk_bytes: bytes, spk_signature: bytes, opks_bytes: list[bytes]):
+        self.spk_bytes = spk_bytes
+        self.spk_signature = spk_signature
+        self.opks_bytes = opks_bytes
+
+    def serialize(self) -> bytes:
+        payload = b""
+        payload += _encode_bytes(self.spk_bytes)
+        payload += _encode_bytes(self.spk_signature)
+        payload += len(self.opks_bytes).to_bytes(4, "big")
+        for opk in self.opks_bytes:
+            payload += _encode_bytes(opk)
+        return payload
+
+    @staticmethod
+    def deserialize(data: bytes):
+        offset = 0
+        spk_bytes, offset = _decode_bytes(data, offset)
+        spk_signature, offset = _decode_bytes(data, offset)
+        num_opks = int.from_bytes(data[offset : offset + 4], "big")
+        offset += 4
+        opks = []
+        for _ in range(num_opks):
+            opk, offset = _decode_bytes(data, offset)
+            opks.append(opk)
+        return UploadPrekeysPacket(spk_bytes, spk_signature, opks)
+
+
+class FetchPrekeyBundlePacket:
+    def __init__(self, username: str):
+        self.username = username
+
+    def serialize(self) -> bytes:
+        payload = b""
+        payload += len(self.username).to_bytes(1, byteorder="big")
+        payload += self.username.encode("utf-8")
+        return payload
+
+    @staticmethod
+    def deserialize(data: bytes):
+        username_length = int.from_bytes(data[0:1], byteorder="big")
+        username = data[1 : 1 + username_length].decode("utf-8")
+        return FetchPrekeyBundlePacket(username)
+
+
+class PrekeyBundlePacket:
+    def __init__(self, username: str, ik_bytes: bytes, spk_bytes: bytes, spk_signature: bytes, opk_bytes: bytes | None = None):
+        self.username = username
+        self.ik_bytes = ik_bytes
+        self.spk_bytes = spk_bytes
+        self.spk_signature = spk_signature
+        self.opk_bytes = opk_bytes
+
+    def serialize(self) -> bytes:
+        payload = b""
+        payload += len(self.username).to_bytes(1, byteorder="big")
+        payload += self.username.encode("utf-8")
+        payload += _encode_bytes(self.ik_bytes)
+        payload += _encode_bytes(self.spk_bytes)
+        payload += _encode_bytes(self.spk_signature)
+        if self.opk_bytes:
+            payload += b"\x01"
+            payload += _encode_bytes(self.opk_bytes)
+        else:
+            payload += b"\x00"
+        return payload
+
+    @staticmethod
+    def deserialize(data: bytes):
+        offset = 0
+        username_length = int.from_bytes(data[offset : offset + 1], byteorder="big")
+        offset += 1
+        username = data[offset : offset + username_length].decode("utf-8")
+        offset += username_length
+        ik_bytes, offset = _decode_bytes(data, offset)
+        spk_bytes, offset = _decode_bytes(data, offset)
+        spk_signature, offset = _decode_bytes(data, offset)
+        has_opk = data[offset] == 1
+        offset += 1
+        opk_bytes = None
+        if has_opk:
+            opk_bytes, offset = _decode_bytes(data, offset)
+        return PrekeyBundlePacket(username, ik_bytes, spk_bytes, spk_signature, opk_bytes)
+
+
+class PrekeyRequestPacket:
+    def __init__(self, count: int):
+        self.count = count
+
+    def serialize(self) -> bytes:
+        return self.count.to_bytes(4, "big")
+
+    @staticmethod
+    def deserialize(data: bytes):
+        count = int.from_bytes(data, "big")
+        return PrekeyRequestPacket(count)
+
+
 def serialize_packet(packet) -> bytes:
     if isinstance(packet, RegisterPacket):
         pt = PacketType.Register
     elif isinstance(packet, LoginPacket):
         pt = PacketType.Login
-    elif isinstance(packet, SendMessagePacket):
-        pt = PacketType.SendMessage
-    elif isinstance(packet, MessagePacket):
-        pt = PacketType.MessagePacket
     elif isinstance(packet, ServerCertificatePacket):
         pt = PacketType.ServerCertificate
     elif isinstance(packet, SessionKeyExchangePacket):
@@ -351,13 +500,21 @@ def serialize_packet(packet) -> bytes:
         pt = PacketType.STSServerResponse
     elif isinstance(packet, STSClientVerifyPacket):
         pt = PacketType.STSClientVerify
+    elif isinstance(packet, UploadPrekeysPacket):
+        pt = PacketType.UploadPrekeys
+    elif isinstance(packet, FetchPrekeyBundlePacket):
+        pt = PacketType.FetchPrekeyBundle
+    elif isinstance(packet, PrekeyBundlePacket):
+        pt = PacketType.PrekeyBundle
+    elif isinstance(packet, PrekeyRequestPacket):
+        pt = PacketType.PrekeyRequest
     else:
         raise ValueError(f"Unknown packet {type(packet)}")
 
     return pt.value.to_bytes(1, "big") + packet.serialize()
 
 
-def deserialize_packet(data: bytes):
+def deserialize_packet(data: bytes, debug: bool = False):
     packet_type = data[0]
     payload = data[1:]
 
@@ -365,10 +522,6 @@ def deserialize_packet(data: bytes):
         return RegisterPacket.deserialize(payload)
     elif packet_type == PacketType.Login.value:
         return LoginPacket.deserialize(payload)
-    elif packet_type == PacketType.SendMessage.value:
-        return SendMessagePacket.deserialize(payload)
-    elif packet_type == PacketType.MessagePacket.value:
-        return MessagePacket.deserialize(payload)
     elif packet_type == PacketType.ServerCertificate.value:
         return ServerCertificatePacket.deserialize(payload)
     elif packet_type == PacketType.SessionKeyExchange.value:
@@ -384,11 +537,19 @@ def deserialize_packet(data: bytes):
     elif packet_type == PacketType.STSClientVerify.value:
         return STSClientVerifyPacket.deserialize(payload)
     elif packet_type == PacketType.EncryptedMessage.value:
-        return EncryptedMessagePacket.deserialize(payload)
+        return EncryptedMessagePacket.deserialize(payload, debug=debug)
     elif packet_type == PacketType.GetCertificate.value:
         return GetCertificatePacket.deserialize(payload)
     elif packet_type == PacketType.PeerCertificate.value:
         return PeerCertificatePacket.deserialize(payload)
+    elif packet_type == PacketType.UploadPrekeys.value:
+        return UploadPrekeysPacket.deserialize(payload)
+    elif packet_type == PacketType.FetchPrekeyBundle.value:
+        return FetchPrekeyBundlePacket.deserialize(payload)
+    elif packet_type == PacketType.PrekeyBundle.value:
+        return PrekeyBundlePacket.deserialize(payload)
+    elif packet_type == PacketType.PrekeyRequest.value:
+        return PrekeyRequestPacket.deserialize(payload)
     else:
         raise ValueError(f"Unknown packet type {packet_type}")
 

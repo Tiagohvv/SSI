@@ -3,10 +3,13 @@ import argparse
 import socket
 import threading
 import sys
+import subprocess
 import os
 import time
 import base64
 import datetime
+import json
+import select
 from cryptography import x509
 from cryptography.x509.oid import NameOID
 from cryptography.hazmat.primitives import serialization, hashes
@@ -14,11 +17,18 @@ from cryptography.hazmat.primitives.asymmetric import padding, ec, rsa
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePrivateKey
+from prompt_toolkit import PromptSession
+from prompt_toolkit.patch_stdout import patch_stdout
+
+# Global debug flag
+logs = False
+
+def debug_print(message: str):
+    if logs:
+        print(message)
 
 from utils.packets import (
     LoginPacket,
-    MessagePacket,
-    SendMessagePacket,
     EncryptedMessagePacket,
     GetCertificatePacket,
     PeerCertificatePacket,
@@ -27,11 +37,16 @@ from utils.packets import (
     STSServerResponsePacket,
     STSClientVerifyPacket,
     CertificateResponsePacket,
+    UploadPrekeysPacket,
+    FetchPrekeyBundlePacket,
+    PrekeyBundlePacket,
+    PrekeyRequestPacket,
     deserialize_packet,
     serialize_packet,
     send_framed_data,
     recv_framed_data,
 )
+from utils.x3dh import X3DHManager
 
 
 class Client:
@@ -44,6 +59,8 @@ class Client:
         root_ca_path: str | None = None,
         username: str | None = None,
         auto_request_cert: bool = False,
+        peer_certs: dict[str, bytes] | None = None,
+        cert_events: dict[str, threading.Event] | None = None,
     ):
         self.host = host
         self.port = port
@@ -52,6 +69,21 @@ class Client:
         self.username = username
         self.auto_request_cert = auto_request_cert
 
+        # peer cert cache and sync events
+        self.peer_certs: dict[str, bytes] = {}
+        self.prekey_bundles: dict[str, dict] = {} # user -> bundle dict
+        self.cert_events: dict[str, threading.Event] = {}
+        self.bundle_events: dict[str, threading.Event] = {}
+        
+        self.x3dh = X3DHManager()
+        self.spk_priv = None
+        self.opks_priv: dict[bytes, any] = {} # public_bytes -> private_key
+        
+        self.client_priv_key = None
+        self.client_cert_bytes = None
+        self.root_ca = None
+        self.contacts_path = None
+        
         # Determine per-user storage paths when defaults are not explicitly provided.
         base_dir = "client"
         if key_path is None or cert_path is None:
@@ -69,8 +101,15 @@ class Client:
         self.key_path = key_path
         self.cert_path = cert_path
         self.root_ca_path = root_ca_path
+        
+        # Contacts persistence
+        if self.username:
+            user_dir = os.path.dirname(self.key_path)
+            self.contacts_path = os.path.join(user_dir, "contacts.json")
+        self.contacts: dict[str, list[dict]] = self.load_contacts()
+        self.current_chat: str | None = None
 
-        print("[*] Loading client key and certificate...")
+        debug_print("[*] Loading client key and certificate...")
 
         # Load or generate private key
         try:
@@ -132,6 +171,9 @@ class Client:
             except Exception:
                 pass
             self.client_cert_bytes = cert_pem
+        
+        # Load X3DH Prekeys
+        self.load_prekeys()
 
         # Load CA Root (optional)
         try:
@@ -140,9 +182,23 @@ class Client:
         except FileNotFoundError:
             self.root_ca = None
 
-        # peer cert cache and sync events
-        self.peer_certs: dict[str, bytes] = {}
-        self.cert_events: dict[str, threading.Event] = {}
+    def load_contacts(self) -> dict[str, list[dict]]:
+        if self.contacts_path and os.path.exists(self.contacts_path):
+            try:
+                with open(self.contacts_path, "r") as f:
+                    return json.load(f)
+            except Exception as e:
+                print(f"[-] Erro ao carregar contactos: {e}")
+        return {}
+
+    def save_contacts(self):
+        if self.contacts_path:
+            try:
+                os.makedirs(os.path.dirname(self.contacts_path), exist_ok=True)
+                with open(self.contacts_path, "w") as f:
+                    json.dump(self.contacts, f)
+            except Exception as e:
+                debug_print(f"[-] Erro ao guardar contactos: {e}")
 
     def start(self):
         try:
@@ -162,7 +218,7 @@ class Client:
             self.client_socket.close()
 
     def perform_handshake(self):
-        print("[*] Iniciando STS Handshake...")
+        debug_print("[*] Iniciando STS Handshake...")
         try:
             # 1. Cliente gera a sua chave efémera DH
             client_dh_private = ec.generate_private_key(ec.SECP256R1())
@@ -191,7 +247,6 @@ class Client:
 
             data_to_verify = server_dh_pub_bytes + client_dh_pub_bytes
             server_pub = server_cert.public_key()
-
             if isinstance(server_pub, rsa.RSAPublicKey):
                 server_pub.verify(
                     response_packet.signature,
@@ -202,21 +257,21 @@ class Client:
                     ),
                     hashes.SHA256(),
                 )
-                print("[+] Server Signature Verified.")
-
-            # Se a assinatura for válida, calcular a mesma chave!
+                debug_print("[+] Server Signature Verified.")
+ 
+            # Se a assinatura for válida, calcular a mesma chave
             server_dh_pub = serialization.load_pem_public_key(server_dh_pub_bytes)
             # Ensure the loaded public key is an EC key before using it in ECDH
             if not isinstance(server_dh_pub, ec.EllipticCurvePublicKey):
-                print("[-] Handshake Failed: Server DH key is not an elliptic-curve public key.")
+                debug_print("[-] Handshake Failed: Server DH key is not an elliptic-curve public key.")
                 return False
             shared_secret = client_dh_private.exchange(ec.ECDH(), server_dh_pub)
-            print("[+] Shared Secret Computed.")
+            debug_print("[+] Shared Secret Computed.")
             derived_key = HKDF(
                 algorithm=hashes.SHA256(), length=32, salt=None, info=b"sts_handshake"
             ).derive(shared_secret)
 
-            # 5. Ativar a encriptação!
+            # 5. Ativar a encriptação
             self.fernet = Fernet(base64.urlsafe_b64encode(derived_key))
 
             # 6. Assinar e Enviar Msg 3 (A framework send_packet vai encriptar isto automaticamente)
@@ -233,7 +288,7 @@ class Client:
                     STSClientVerifyPacket(self.client_cert_bytes, signature_client)
                 )
 
-                print("[+] STS Executado. Sessão Encriptada em Funcionalidade!")
+                debug_print("[+] STS Executado. Sessão Encriptada em Funcionalidade!")
                 return True
 
             return False
@@ -249,15 +304,15 @@ class Client:
                     print("\n[-] Server closed the connection.")
                     os._exit(0)
 
-                # show derived key in debug (do not log raw keys in production!)
+                # show derived key in debug
                 if self.fernet:
-                    print(f"\n[*] Derived session key (base64): {base64.urlsafe_b64encode(self.fernet._signing_key + self.fernet._encryption_key).decode()}")
+                    debug_print(f"\n[*] Derived session key (base64): {base64.urlsafe_b64encode(self.fernet._signing_key + self.fernet._encryption_key).decode()}")
 
                 # Decrypt
                 if self.fernet:
                     data = self.fernet.decrypt(data)
 
-                packet = deserialize_packet(data)
+                packet = deserialize_packet(data, debug=logs)
                 self.handle_packet(packet)
 
             except Exception as e:
@@ -270,51 +325,190 @@ class Client:
             serialized = self.fernet.encrypt(serialized)
         send_framed_data(self.client_socket, serialized)
 
-    def input_loop(self):
-        print("Commands: login <user>, send <user> <msg>, exit")
-        while True:
+    def handle_login(self):
+        # Garantir que estamos com sessão ativa
+        if not self.username:
+            print("Por favor, faça login.")
+            self.username = input("Username: ")
+            user_dir = os.path.join("client", self.username)
+            self.contacts_path = os.path.join(user_dir, "contacts.json")
+            self.contacts = self.load_contacts()
+
+        # Enviar pacote de login ao servidor
+        packet = LoginPacket(self.username, "password")
+        self.send_packet(packet)
+        
+        if self.auto_request_cert:
             try:
-                command = input(">> ")
-                args = command.strip().split()
-                if not args:
-                    continue
+                builder = x509.CertificateSigningRequestBuilder().subject_name(
+                    x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, self.username)])
+                )
+                csr = builder.sign(self.client_priv_key, hashes.SHA256())
+                csr_pem = csr.public_bytes(serialization.Encoding.PEM)
+                self.send_packet(CertificateRequestPacket(csr_pem))
+                debug_print("[+] Sent CSR to server for CA signing")
+            except Exception as e:
+                print(f"[-] Failed to send CSR: {e}")
+        
+        # Upload X3DH Prekeys
+        self.upload_prekeys()
 
-                cmd = args[0].lower()
+    def get_sorted_contacts(self):
+        # Retorna a lista de nomes de contactos ordenada pela última mensagem (mais recente primeiro)
+        def get_last_timestamp(name):
+            messages = self.contacts[name]
+            if not messages:
+                return "" # Sem mensagens -> fundo da lista
+            return messages[-1]["timestamp"]
+        
+        return sorted(self.contacts.keys(), key=get_last_timestamp, reverse=True)
 
-                if cmd in ["exit", "quit"]:
+    def display_menu(self):
+        if not logs:
+            subprocess.run(["clear"], check=True)
+        print("="*30)
+        print(f" LOGADO COMO: {self.username}")
+        print("="*30)
+        print("0: Adicionar Contacto")
+        
+        sorted_names = self.get_sorted_contacts()
+        for i, name in enumerate(sorted_names):
+            messages = self.contacts[name]
+            unread_count = sum(1 for m in messages if not m.get("read", True))
+            unread_str = f" ({unread_count} novas)" if unread_count > 0 else ""
+            print(f"{i+1}: {name}{unread_str}")
+            
+        print("exit: Sair do programa")
+        print("-" * 30)
+
+    def handle_add_contact(self):
+        # Bloquear atualizações automáticas enquanto pedimos input
+        old_chat_state = self.current_chat
+        self.current_chat = "contactos"
+        
+        session = PromptSession()
+        try:
+            print("\n" + "-"*30)
+            new_contact = session.prompt("Username do novo contacto: ").strip()
+            print("-"*30)
+            
+            if not new_contact or new_contact == self.username:
+                self.current_chat = old_chat_state
+                return
+            
+            debug_print(f"[*] A verificar utilizador '{new_contact}' no servidor...")
+            cert_bytes = self.get_peer_cert(new_contact)
+            
+            if cert_bytes:
+                if new_contact not in self.contacts:
+                    self.contacts[new_contact] = []
+                    print(f"[+] Contacto '{new_contact}' adicionado.")
+                else:
+                    print(f"[*] O contacto '{new_contact}' já existe.")
+            else:
+                print(f"[-] Utilizador '{new_contact}' não encontrado.")
+            
+            # Pequena pausa para o utilizador ler o resultado
+            time.sleep(1.5)
+            
+        except KeyboardInterrupt:
+            pass
+            
+        self.current_chat = old_chat_state
+
+    def redraw_chat(self, contact_name):
+        # Limpar o terminal
+        if not logs:
+            subprocess.run(["clear"], check=True)
+        print("="*40)
+        print(f" CHAT COM: {contact_name} (Digite '/back' para sair)")
+        print("="*40)
+        
+        history = self.contacts[contact_name]
+        if not history:
+            print(" (Nenhuma mensagem)")
+        else:
+            for msg in history:
+                sender = "EU" if msg["sender"] == "me" else msg["sender"]
+                print(f"[{msg['timestamp']}] {sender}: {msg['content']}")
+        print("-" * 40)
+
+    def open_chat(self, contact_name):
+        self.current_chat = contact_name
+        # Marcar todas como lidas ao entrar
+        for msg in self.contacts[contact_name]:
+            msg["read"] = True
+            
+        session = PromptSession()
+        
+        with patch_stdout():
+            # Desenho inicial da página
+            self.redraw_chat(contact_name)
+            
+            while True:
+                try:
+                    choice = session.prompt(f"[{contact_name}] >> ").strip()
+                    
+                    if choice.lower() == "/back":
+                        break
+                    elif choice:
+                        # Enviar mensagem
+                        self.send_encrypted_message(contact_name, choice)
+                        # Adicionar ao histórico local
+                        timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        self.contacts[contact_name].append({
+                            "sender": "me",
+                            "content": choice,
+                            "timestamp": timestamp,
+                            "read": True
+                        })
+                        self.redraw_chat(contact_name)
+                        
+                except EOFError:
                     break
+                except KeyboardInterrupt:
+                    continue
+        
+        self.current_chat = None
 
-                elif cmd == "login":
-                    username = args[1]
-                    packet = LoginPacket(username, "password")
-                    self.send_packet(packet)
+    def input_loop(self):
+        self.handle_login()
+        session = PromptSession()
 
-                    # Optionally request CA-signed certificate after login
-                    if self.auto_request_cert:
-                        try:
-                            builder = x509.CertificateSigningRequestBuilder().subject_name(
-                                x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, username)])
-                            )
-                            csr = builder.sign(self.client_priv_key, hashes.SHA256())
-                            csr_pem = csr.public_bytes(serialization.Encoding.PEM)
-                            self.send_packet(CertificateRequestPacket(csr_pem))
-                            print("[+] Sent CSR to server for CA signing")
-                        except Exception as e:
-                            print(f"[-] Failed to send CSR: {e}")
+        with patch_stdout():
+            while True:
+                try:
+                    self.display_menu()
+                    choice = session.prompt("Escolha uma opção: ").strip()
 
-                elif cmd == "send":
-                    recipient = args[1]
-                    message = " ".join(args[2:])
-                    self.send_encrypted_message(recipient, message)
+                    match choice.lower():
+                        case "exit":
+                            print("[*] A guardar contactos e a sair...")
+                            self.save_contacts()
+                            os._exit(0)
+                        case "0":
+                            self.handle_add_contact()
+                        case choice if choice.isdigit():
+                            idx = int(choice) - 1
+                            sorted_names = self.get_sorted_contacts()
+                            if 0 <= idx < len(sorted_names):
+                                self.open_chat(sorted_names[idx])
+                            else:
+                                print("[-] Opção inválida.")
+                        case "":
+                            continue
+                        case _:
+                            print("[-] Opção inválida. Use números ou 'exit'.")
 
-            except KeyboardInterrupt:
-                break
+                except KeyboardInterrupt:
+                    self.save_contacts()
+                    break
+                except Exception as e:
+                    debug_print(f"[-] Erro no loop de interface: {e}")
 
     def handle_packet(self, packet):
-        if isinstance(packet, MessagePacket):
-            print(f"\n[{packet.sender}]: {packet.message}")
-        elif isinstance(packet, CertificateResponsePacket):
-            print(f"\n[+] Received Signed Certificate!")
+        if isinstance(packet, CertificateResponsePacket):
+            debug_print(f"\n[+] Received Signed Certificate!")
             try:
                 cert_dir = os.path.dirname(self.cert_path)
                 if cert_dir:
@@ -326,7 +520,7 @@ class Client:
                 except Exception:
                     pass
                 self.client_cert_bytes = packet.certificate_bytes
-                print(f"[+] Saved to '{self.cert_path}'")
+                debug_print(f"[+] Saved to '{self.cert_path}'")
             except Exception as e:
                 print(f"[-] Failed to save certificate: {e}")
 
@@ -336,40 +530,103 @@ class Client:
                 self.peer_certs[packet.username] = packet.certificate_bytes
                 if packet.username in self.cert_events:
                     self.cert_events[packet.username].set()
-                print(f"[+] Cached certificate for {packet.username}")
+                debug_print(f"[+] Cached certificate for {packet.username}")
             else:
                 # empty response = not found
                 if packet.username in self.cert_events:
                     self.cert_events[packet.username].set()
-                print(f"[-] No certificate found for {packet.username}")
+                debug_print(f"[-] No certificate found for {packet.username}")
+
+        elif isinstance(packet, PrekeyBundlePacket):
+            if packet.ik_bytes:
+                self.prekey_bundles[packet.username] = {
+                    "ik": packet.ik_bytes,
+                    "spk": packet.spk_bytes,
+                    "sig": packet.spk_signature,
+                    "opk": packet.opk_bytes
+                }
+                debug_print(f"[+] Received Prekey Bundle for {packet.username}")
+            else:
+                debug_print(f"[-] No Prekey Bundle found for {packet.username}")
+            
+            if packet.username in self.bundle_events:
+                self.bundle_events[packet.username].set()
+
+        elif isinstance(packet, PrekeyRequestPacket):
+            debug_print(f"[*] Server requested {packet.count} more prekeys.")
+            self.replenish_opks(packet.count)
 
         elif isinstance(packet, EncryptedMessagePacket):
             try:
-                # Verify sender signature and decrypt
+                # Verify sender signature
                 sender_cert = x509.load_pem_x509_certificate(packet.sender_cert_bytes)
                 sender_pub = sender_cert.public_key()
+                sender_name = sender_cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
 
-                data_to_verify = packet.transport_info + packet.ciphertext
+                # Data to verify depends on whether OPK was used
+                data_to_verify = packet.ek_a_bytes + packet.ciphertext
+                if packet.used_opk_bytes:
+                    data_to_verify = packet.ek_a_bytes + packet.used_opk_bytes + packet.ciphertext
 
                 if isinstance(sender_pub, ec.EllipticCurvePublicKey):
                     sender_pub.verify(packet.signature, data_to_verify, ec.ECDSA(hashes.SHA256()))
                 else:
                     raise ValueError("Unsupported sender public key for signature verification")
 
-                # Decrypt based on transport type
-                # Ephemeral EC ECDH
-                eph_pub = serialization.load_pem_public_key(packet.transport_info)
-                if not isinstance(self.client_priv_key, ec.EllipticCurvePrivateKey) or not isinstance(eph_pub, ec.EllipticCurvePublicKey):
-                    raise ValueError("Client private key or Server public key not EC, cannot perform ECDH")
-                shared = self.client_priv_key.exchange(ec.ECDH(), eph_pub)
-                derived = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b"e2ee").derive(shared)
-                print(f"[*] Derived E2EE key for message for {packet.recipient} (base64): {base64.urlsafe_b64encode(derived).decode()}")
-                f = Fernet(base64.urlsafe_b64encode(derived))
+                # Perform X3DH Recipient calculation
+                ik_b_priv = self.client_priv_key
+                # We need to find which SPK was used (we only have one)
+                spk_b_priv = self.spk_priv 
+                
+                ik_a_pub = sender_pub
+                ek_a_pub = self.x3dh.deserialize_public_key(packet.ek_a_bytes)
+                
+                opk_b_priv = None
+                if packet.used_opk_bytes:
+                    if packet.used_opk_bytes in self.opks_priv:
+                        opk_b_priv = self.opks_priv.pop(packet.used_opk_bytes)
+                        debug_print(f"[*] Found matching One-Time Prekey for message from {sender_name}")
+                        # Save the updated opks.json
+                        self.save_opks()
+                    else:
+                        debug_print(f"[!] Received message using unknown OPK from {sender_name}")
+
+                shared_key = self.x3dh.calculate_x3dh_recipient(
+                    ik_b_priv, spk_b_priv, ik_a_pub, ek_a_pub, opk_b_priv
+                )
+                
+                debug_print(f"[*] Derived X3DH key (base64): {base64.urlsafe_b64encode(shared_key).decode()}")
+                f = Fernet(base64.urlsafe_b64encode(shared_key))
                 plaintext = f.decrypt(packet.ciphertext).decode()
 
-                print(f"\n[{sender_cert.subject.rfc4514_string()}]: {plaintext}")
+                debug_print(f"[*] Decrypted message from {sender_name}: {plaintext}")
+                
+                # Adicionar ao histórico
+                sender_name = sender_cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
+                
+                if sender_name not in self.contacts:
+                    self.contacts[sender_name] = []
+                
+                timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                is_read = (sender_name == self.current_chat)
+                
+                self.contacts[sender_name].append({
+                    "sender": sender_name,
+                    "content": plaintext,
+                    "timestamp": timestamp,
+                    "read": is_read
+                })
+                
+                # Formatação
+                if sender_name == self.current_chat:
+                    # Reescrever a página se o chat estiver aberto
+                    self.redraw_chat(self.current_chat)
+                elif self.current_chat is None:
+                    # Se estiver no menu, redesenha o menu com os novos contadores
+                    self.display_menu()
+
             except Exception as e:
-                print(f"\n[-] Failed to process EncryptedMessage: {e}")
+                debug_print(f"\n[-] Failed to process EncryptedMessage: {e}")
 
     def get_peer_cert(self, username: str, timeout: int = 5) -> bytes | None:
         if username in self.peer_certs:
@@ -380,46 +637,133 @@ class Client:
         ev.wait(timeout)
         return self.peer_certs.get(username)
 
+    def get_prekey_bundle(self, username: str, timeout: int = 5) -> dict | None:
+        ev = threading.Event()
+        self.bundle_events[username] = ev
+        self.send_packet(FetchPrekeyBundlePacket(username))
+        ev.wait(timeout)
+        return self.prekey_bundles.get(username)
+
+    def load_prekeys(self):
+        user_dir = os.path.dirname(self.key_path)
+        spk_path = os.path.join(user_dir, "spk.key")
+        opks_path = os.path.join(user_dir, "opks.json")
+
+        try:
+            with open(spk_path, "rb") as f:
+                self.spk_priv = self.x3dh.deserialize_private_key(f.read())
+            
+            if os.path.exists(opks_path):
+                with open(opks_path, "r") as f:
+                    opks_data = json.load(f)
+                    for pub_b64, priv_pem in opks_data.items():
+                        pub_bytes = base64.b64decode(pub_b64)
+                        self.opks_priv[pub_bytes] = self.x3dh.deserialize_private_key(priv_pem.encode())
+            debug_print("[*] Loaded existing X3DH prekeys.")
+        except FileNotFoundError:
+            debug_print("[*] No file of prekeys found. Creating the files.")
+            self.spk_priv = self.x3dh.generate_key_pair()
+            with open(spk_path, "wb") as f:
+                f.write(self.x3dh.serialize_private_key(self.spk_priv))
+            
+            self.save_opks()
+
+    def save_opks(self):
+        user_dir = os.path.dirname(self.key_path)
+        opks_path = os.path.join(user_dir, "opks.json")
+        opks_data = {}
+        for pub_bytes, priv_key in self.opks_priv.items():
+            pub_b64 = base64.b64encode(pub_bytes).decode()
+            priv_pem = self.x3dh.serialize_private_key(priv_key).decode()
+            opks_data[pub_b64] = priv_pem
+        with open(opks_path, "w") as f:
+            json.dump(opks_data, f, indent=4)
+
+    def _send_prekeys_bundle(self, opks_list: list[bytes]):
+        """Helper interno para assinar e enviar o bundle de prekeys para o servidor."""
+        if not self.spk_priv:
+            return
+        
+        spk_pub_bytes = self.x3dh.serialize_public_key(self.spk_priv.public_key())
+        # Assinar a SPK com a Identity Key
+        signature = self.client_priv_key.sign(spk_pub_bytes, ec.ECDSA(hashes.SHA256()))
+        
+        self.send_packet(UploadPrekeysPacket(spk_pub_bytes, signature, opks_list))
+
+    def generate_opks(self, count: int) -> list[bytes]:
+        """Gera 'count' novas OPKs, guarda-as localmente e retorna as chaves públicas."""
+        new_pubs = []
+        for _ in range(count):
+            new_opk = self.x3dh.generate_key_pair()
+            pub_bytes = new_opk.public_key().public_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PublicFormat.SubjectPublicKeyInfo
+            )
+            self.opks_priv[pub_bytes] = new_opk
+            new_pubs.append(pub_bytes)
+        
+        self.save_opks()
+        return new_pubs
+
+    def upload_prekeys(self):
+        """Upload inicial (apenas chaves mestras, sem OPKs)."""
+        debug_print("[*] Uploading X3DH Identity and Signed Prekeys...")
+        self._send_prekeys_bundle([])
+
+    def replenish_opks(self, count: int):
+        """Gera e faz upload de 'count' novas OPKs a pedido do servidor."""
+        debug_print(f"[*] Generating {count} new OPKs for replenishment...")
+        new_pubs = self.generate_opks(count)
+        self._send_prekeys_bundle(new_pubs)
+
     def send_encrypted_message(self, recipient: str, message: str):
-        # Fetch recipient cert
-        cert_bytes = self.get_peer_cert(recipient)
-        if not cert_bytes:
-            print(f"[-] Could not obtain certificate for {recipient}")
+        # Fetch recipient prekey bundle
+        bundle = self.get_prekey_bundle(recipient)
+        if not bundle:
+            debug_print(f"[-] Could not obtain prekey bundle for {recipient}")
             return
 
         try:
-            recipient_cert = x509.load_pem_x509_certificate(cert_bytes)
-            recipient_pub = recipient_cert.public_key()
-            plaintext = message.encode()
-
-            # If recipient public key is EC -> ephemeral ECDH
-            if isinstance(recipient_pub, ec.EllipticCurvePublicKey):
-                print("[*] Recipient has EC key, using ephemeral ECDH encryption")
-                eph_priv = ec.generate_private_key(ec.SECP256R1())
-                eph_pub_bytes = eph_priv.public_key().public_bytes(
-                    encoding=serialization.Encoding.PEM,
-                    format=serialization.PublicFormat.SubjectPublicKeyInfo,
-                )
-                shared = eph_priv.exchange(ec.ECDH(), recipient_pub)
-                derived = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b"e2ee").derive(shared)
-                f = Fernet(base64.urlsafe_b64encode(derived))
-                ciphertext = f.encrypt(plaintext)
-                data_to_sign = eph_pub_bytes + ciphertext
-
-                # Sign
-                if isinstance(self.client_priv_key, ec.EllipticCurvePrivateKey):
-                    sig = self.client_priv_key.sign(data_to_sign, ec.ECDSA(hashes.SHA256()))
-                else:
-                    raise ValueError("Unsupported client private key for signing")
-
-                pkt = EncryptedMessagePacket(recipient, eph_pub_bytes, sig, self.client_cert_bytes, ciphertext)
-                self.send_packet(pkt)
-
-            else:
-                print("[-] Recipient public key type unsupported for E2EE")
+            ik_b = self.x3dh.deserialize_public_key(bundle["ik"])
+            spk_b = self.x3dh.deserialize_public_key(bundle["spk"])
+            opk_b = self.x3dh.deserialize_public_key(bundle["opk"]) if bundle["opk"] else None
+            
+            # Verify bundle signature
+            ik_b.verify(bundle["sig"], bundle["spk"], ec.ECDSA(hashes.SHA256()))
+            
+            # Sender generates ephemeral key EK_A
+            ek_a_priv = self.x3dh.generate_key_pair()
+            ek_a_pub_bytes = self.x3dh.serialize_public_key(ek_a_priv.public_key())
+            
+            # Perform X3DH
+            shared_key = self.x3dh.calculate_x3dh_sender(
+                self.client_priv_key, ek_a_priv, ik_b, spk_b, opk_b
+            )
+            
+            debug_print(f"[*] Derived X3DH key (base64): {base64.urlsafe_b64encode(shared_key).decode()}")
+            
+            f = Fernet(base64.urlsafe_b64encode(shared_key))
+            ciphertext = f.encrypt(message.encode())
+            
+            # Sign the message (EK_A + OPK_B_bytes + ciphertext)
+            data_to_sign = ek_a_pub_bytes + ciphertext
+            if bundle["opk"]:
+                data_to_sign = ek_a_pub_bytes + bundle["opk"] + ciphertext
+                
+            sig = self.client_priv_key.sign(data_to_sign, ec.ECDSA(hashes.SHA256()))
+            
+            pkt = EncryptedMessagePacket(
+                recipient, 
+                ek_a_pub_bytes, 
+                sig, 
+                self.client_cert_bytes, 
+                ciphertext, 
+                bundle["opk"]
+            )
+            self.send_packet(pkt)
 
         except Exception as e:
-            print(f"[-] Failed to encrypt and send message: {e}")
+            debug_print(f"[-] Failed to encrypt and send message via X3DH: {e}")
 
 
 if __name__ == "__main__":
@@ -431,7 +775,14 @@ if __name__ == "__main__":
     parser.add_argument("--port", default=5000, type=int, help="Server port")
     parser.add_argument("--name", default=None, help="Optional username used when generating self-signed cert or CSR subject")
     parser.add_argument("--auto-request-cert", action="store_true", help="Request CA-signed certificate from server after login via CSR")
+    parser.add_argument("--logs", type=str, default="False", help="Enable debug logs (True/False)")
     args = parser.parse_args()
+
+    # Update global logs flag
+    if args.logs.lower() == "true":
+        logs = True
+    else:
+        logs = False
 
     Client(
         host=args.host,

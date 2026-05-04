@@ -2,3 +2,5 @@ server_data.db
 client/instance_*
 *.crt
 *.key
+contacts.json
+opks.json

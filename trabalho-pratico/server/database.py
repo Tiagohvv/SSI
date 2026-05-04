@@ -30,18 +30,30 @@ class Database:
                     username TEXT UNIQUE NOT NULL,
                     password_hash BLOB NOT NULL,
                     salt BLOB NOT NULL,
+                    certificate BLOB,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             """)
 
-            # Tabela de Contactos (Relação muitos-para-muitos)
+
+            # Tabela de X3DH Prekeys
             cursor.execute("""
-                CREATE TABLE IF NOT EXISTS contacts (
+                CREATE TABLE IF NOT EXISTS prekeys (
+                    user_id INTEGER PRIMARY KEY,
+                    ik_bytes BLOB NOT NULL,
+                    spk_bytes BLOB NOT NULL,
+                    spk_signature BLOB NOT NULL,
+                    FOREIGN KEY(user_id) REFERENCES users(id)
+                )
+            """)
+
+            # Tabela de One-Time Prekeys
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS one_time_prekeys (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
                     user_id INTEGER,
-                    contact_id INTEGER,
-                    PRIMARY KEY (user_id, contact_id),
-                    FOREIGN KEY(user_id) REFERENCES users(id),
-                    FOREIGN KEY(contact_id) REFERENCES users(id)
+                    opk_bytes BLOB NOT NULL UNIQUE,
+                    FOREIGN KEY(user_id) REFERENCES users(id)
                 )
             """)
 
@@ -104,46 +116,23 @@ class Database:
 
         return new_hash == stored_hash
 
-    def add_contact(self, username, contact_username) -> bool:
-        """
-        Adiciona 'contact_username' à lista de contactos de 'username'.
-        """
-        user_id = self.get_user_id(username)
-        contact_id = self.get_user_id(contact_username)
-
-        if not user_id or not contact_id:
-            return False  # Um dos utilizadores não existe
-
-        try:
-            cursor = self.conn.cursor()
-            cursor.execute(
-                "INSERT OR IGNORE INTO contacts (user_id, contact_id) VALUES (?, ?)",
-                (user_id, contact_id),
-            )
-            self.conn.commit()
-            return True
-        except sqlite3.Error as e:
-            print(f"[ERRO DB] Adicionar contacto falhou: {e}")
-            return False
-
-    def get_contacts(self, username) -> list:
-        """
-        Retorna uma lista de nomes de utilizadores que são contactos de 'username'.
-        """
-        user_id = self.get_user_id(username)
-        if not user_id:
-            return []
-
+    def save_user_certificate(self, username, cert_bytes):
+        """Guarda o certificado de um utilizador na BD."""
         cursor = self.conn.cursor()
-        query = """
-            SELECT u.username 
-            FROM users u
-            JOIN contacts c ON u.id = c.contact_id
-            WHERE c.user_id = ?
-        """
-        cursor.execute(query, (user_id,))
-        rows = cursor.fetchall()
-        return [row["username"] for row in rows]
+        cursor.execute(
+            "UPDATE users SET certificate = ? WHERE username = ?", (cert_bytes, username)
+        )
+        self.conn.commit()
+
+    def get_user_certificate(self, username):
+        """Recupera o certificado de um utilizador da BD."""
+        cursor = self.conn.cursor()
+        cursor.execute(
+            "SELECT certificate FROM users WHERE username = ?", (username,)
+        )
+        row = cursor.fetchone()
+        return row["certificate"] if row else None
+
 
     def get_user_id(self, username):
         """Helper para obter ID pelo nome"""
@@ -152,6 +141,89 @@ class Database:
         row = cursor.fetchone()
         return row["id"] if row else None
 
+    def update_prekeys(self, username, ik_bytes, spk_bytes, spk_signature, opks_bytes):
+        """
+        Atualiza as prekeys de um utilizador.
+        """
+        user_id = self.get_user_id(username)
+        if not user_id:
+            return False
+
+        try:
+            cursor = self.conn.cursor()
+            # Inserir ou substituir prekeys de longo/médio prazo
+            cursor.execute(
+                "INSERT OR REPLACE INTO prekeys (user_id, ik_bytes, spk_bytes, spk_signature) VALUES (?, ?, ?, ?)",
+                (user_id, ik_bytes, spk_bytes, spk_signature),
+            )
+
+            # Inserir One-Time Prekeys
+            for opk in opks_bytes:
+                cursor.execute(
+                    "INSERT OR IGNORE INTO one_time_prekeys (user_id, opk_bytes) VALUES (?, ?)",
+                    (user_id, opk),
+                )
+            self.conn.commit()
+            return True
+        except sqlite3.Error as e:
+            print(f"[ERRO DB] Falha ao atualizar prekeys: {e}")
+            return False
+
+    def get_prekey_bundle(self, username):
+        """
+        Obtém um bundle de prekeys para um utilizador.
+        Remove a One-Time Prekey usada da base de dados.
+        """
+        user_id = self.get_user_id(username)
+        if not user_id:
+            return None
+
+        try:
+            cursor = self.conn.cursor()
+            # Obter IK e SPK
+            cursor.execute(
+                "SELECT ik_bytes, spk_bytes, spk_signature FROM prekeys WHERE user_id = ?",
+                (user_id,),
+            )
+            row = cursor.fetchone()
+            if not row:
+                return None
+
+            ik_bytes = row["ik_bytes"]
+            spk_bytes = row["spk_bytes"]
+            spk_signature = row["spk_signature"]
+
+            # Obter uma OPK (e remover)
+            cursor.execute(
+                "SELECT id, opk_bytes FROM one_time_prekeys WHERE user_id = ? LIMIT 1",
+                (user_id,),
+            )
+            opk_row = cursor.fetchone()
+            opk_bytes = None
+            if opk_row:
+                opk_id = opk_row["id"]
+                opk_bytes = opk_row["opk_bytes"]
+                cursor.execute("DELETE FROM one_time_prekeys WHERE id = ?", (opk_id,))
+
+            self.conn.commit()
+            return {
+                "ik_bytes": ik_bytes,
+                "spk_bytes": spk_bytes,
+                "spk_signature": spk_signature,
+                "opk_bytes": opk_bytes,
+            }
+        except sqlite3.Error as e:
+            print(f"[ERRO DB] Falha ao obter bundle: {e}")
+            return None
+
     def close(self):
         if self.conn:
             self.conn.close()
+    def get_opk_count(self, username):
+        """Conta quantas OPKs restam para um utilizador."""
+        user_id = self.get_user_id(username)
+        if not user_id:
+            return 0
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT COUNT(*) FROM one_time_prekeys WHERE user_id = ?", (user_id,))
+        return cursor.fetchone()[0]
