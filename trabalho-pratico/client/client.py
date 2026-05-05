@@ -15,6 +15,7 @@ from cryptography.x509.oid import NameOID
 from cryptography.hazmat.primitives import serialization, hashes
 from cryptography.hazmat.primitives.asymmetric import padding, ec, rsa
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePrivateKey
 from client.logger import debug_print, set_logs, get_logs
@@ -339,121 +340,7 @@ class Client(ClientUIMixin, ClientMessagingMixin):
                 if self.current_chat is None: self.display_menu()
 
         elif isinstance(packet, EncryptedMessagePacket):
-            try:
-                # Verify sender signature
-                sender_cert = x509.load_pem_x509_certificate(packet.sender_cert_bytes)
-                sender_pub = sender_cert.public_key()
-                sender_name = sender_cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
-
-                # Data to verify depends on whether OPK was used
-                data_to_verify = packet.ek_a_bytes + packet.ciphertext
-                if packet.used_opk_bytes:
-                    data_to_verify = packet.ek_a_bytes + packet.used_opk_bytes + packet.ciphertext
-
-                if isinstance(sender_pub, ec.EllipticCurvePublicKey):
-                    sender_pub.verify(packet.signature, data_to_verify, ec.ECDSA(hashes.SHA256()))
-                else:
-                    raise ValueError("Unsupported sender public key for signature verification")
-
-                # Perform X3DH Recipient calculation
-                ik_b_priv = self.client_priv_key
-                # We need to find which SPK was used (we only have one)
-                spk_b_priv = self.spk_priv 
-                
-                ik_a_pub = sender_pub
-                ek_a_pub = self.x3dh.deserialize_public_key(packet.ek_a_bytes)
-                
-                opk_b_priv = None
-                if packet.used_opk_bytes:
-                    if packet.used_opk_bytes in self.opks_priv:
-                        opk_b_priv = self.opks_priv.pop(packet.used_opk_bytes)
-                        debug_print(f"[*] Found matching One-Time Prekey for message from {sender_name}")
-                        # Save the updated opks.json
-                        self.save_opks()
-                    else:
-                        debug_print(f"[!] Received message using unknown OPK from {sender_name}")
-
-                shared_key = self.x3dh.calculate_x3dh_recipient(
-                    ik_b_priv, spk_b_priv, ik_a_pub, ek_a_pub, opk_b_priv
-                )
-
-                if packet.group_id:
-                    # É uma mensagem de grupo. shared_key é a chave de transporte
-                    try:
-                        f_transport = Fernet(base64.urlsafe_b64encode(shared_key))
-                        msg_key = f_transport.decrypt(packet.group_key_encrypted)
-                        
-                        f_real = Fernet(msg_key)
-                        message_text = f_real.decrypt(packet.ciphertext).decode("utf-8")
-                        
-                        # Encontrar nome do grupo pelo ID usando os novos metadados
-                        group_target_name = None
-                        for name, info in self.contacts.items():
-                            if info.get("is_group") and info.get("group_id") == packet.group_id:
-                                group_target_name = name
-                                break
-                        
-                        if not group_target_name: group_target_name = f"GRUPO_{packet.group_id}"
-                        
-                        # Guardar no histórico do grupo
-                        timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        if group_target_name not in self.contacts:
-                            # Caso de receber msg de grupo sem ter recebido InfoPacket antes
-                            self.contacts[group_target_name] = {
-                                "is_group": True,
-                                "group_id": packet.group_id,
-                                "members": [], # Desconhecidos por agora
-                                "history": []
-                            }
-                        
-                        self.contacts[group_target_name]["history"].append({
-                            "sender": packet.sender_name or sender_name,
-                            "content": message_text,
-                            "timestamp": timestamp,
-                            "read": (group_target_name == self.current_chat)
-                        })
-                        
-                        if group_target_name == self.current_chat:
-                            self.redraw_chat(group_target_name)
-                        elif self.current_chat is None:
-                            self.display_menu()
-                    except Exception as e:
-                        debug_print(f"[-] Erro ao decifrar mensagem de grupo: {e}")
-                else:
-                    # Mensagem privada normal
-                    try:
-                        f_transport = Fernet(base64.urlsafe_b64encode(shared_key))
-                        msg_key = f_transport.decrypt(packet.group_key_encrypted)
-                        
-                        f_real = Fernet(msg_key)
-                        plaintext = f_real.decrypt(packet.ciphertext).decode("utf-8")
-                        
-                        if sender_name not in self.contacts:
-                            self.contacts[sender_name] = {
-                                "is_group": False,
-                                "history": []
-                            }
-                        
-                        timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        self.contacts[sender_name]["history"].append({
-                            "sender": sender_name,
-                            "content": plaintext,
-                            "timestamp": timestamp,
-                            "read": (sender_name == self.current_chat)
-                        })
-                        
-                        if sender_name == self.current_chat:
-                            self.redraw_chat(sender_name)
-                        elif self.current_chat is None:
-                            self.display_menu()
-                    except Exception as e:
-                        debug_print(f"[-] Erro ao decifrar mensagem privada: {e}")
-                
-                self.save_contacts()
-
-
-            except Exception as e:
-                debug_print(f"\n[-] Failed to process EncryptedMessage: {e}")
+            self.handle_encrypted_message(packet)
 
     def get_peer_cert(self, username: str, timeout: int = 5) -> bytes | None:
         if username in self.peer_certs:

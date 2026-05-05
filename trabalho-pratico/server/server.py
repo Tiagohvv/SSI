@@ -185,14 +185,20 @@ class Server:
             client_instance.fernet = Fernet(base64.urlsafe_b64encode(derived_key))
 
             # 7. Receber Msg 3 do Cliente (AGORA JÁ ESTARÁ ENCRIPTADA)
-            enc_data = recv_framed_data(client_instance.client_socket)
-            if not enc_data:
+            try:
+                enc_data = recv_framed_data(client_instance.client_socket)
+                if not enc_data:
+                    return False
+                
+                clear_data = client_instance.fernet.decrypt(enc_data)
+                verify_packet = deserialize_packet(clear_data, debug=True)
+                print("[+] Mensagem de handshake decriptada com sucesso!")
+            except Exception as e:
+                print(f"[-] Erro na decriptação da Msg 3: {e}")
                 return False
 
-            clear_data = client_instance.fernet.decrypt(enc_data)
-            verify_packet = deserialize_packet(clear_data, debug=True)
-
             if not isinstance(verify_packet, STSClientVerifyPacket):
+                print("[-] Handshake falhou: Pacote esperado era STSClientVerifyPacket.")
                 return False
 
             # 8. Validar Assinatura do Cliente (O cliente assinou DH_Cliente + DH_Servidor)
