@@ -41,8 +41,13 @@ from utils.packets import (
     FetchPrekeyBundlePacket,
     PrekeyBundlePacket,
     PrekeyRequestPacket,
+    CreateGroupPacket,
+    GroupMessagePacket,
+    GroupMessageHeader,
+    GroupInfoPacket,
     deserialize_packet,
     serialize_packet,
+    _encode_bytes,
     send_framed_data,
     recv_framed_data,
 )
@@ -220,17 +225,17 @@ class Client:
     def perform_handshake(self):
         debug_print("[*] Iniciando STS Handshake...")
         try:
-            # 1. Cliente gera a sua chave efémera DH
+            # Cliente gera a sua chave efémera DH
             client_dh_private = ec.generate_private_key(ec.SECP256R1())
             client_dh_pub_bytes = client_dh_private.public_key().public_bytes(
                 encoding=serialization.Encoding.PEM,
                 format=serialization.PublicFormat.SubjectPublicKeyInfo,
             )
 
-            # 2. Enviar Msg 1: Diffie-Hellman do Cliente
+            # Enviar Msg 1: Diffie-Hellman do Cliente
             self.send_packet(STSClientHelloPacket(client_dh_pub_bytes))
 
-            # 3. Receber Msg 2: (DH_Servidor, Certificado, Assinatura)
+            # Receber Msg 2: (DH_Servidor, Certificado, Assinatura)
             data = recv_framed_data(self.client_socket)
             if not data:
                 return False
@@ -242,7 +247,7 @@ class Client:
 
             server_dh_pub_bytes = response_packet.server_dh_pub_bytes
 
-            # 4. Validar Assinatura do Servidor e Gerar Chave
+            # Validar Assinatura do Servidor e Gerar Chave
             server_cert = x509.load_pem_x509_certificate(response_packet.cert_bytes)
 
             data_to_verify = server_dh_pub_bytes + client_dh_pub_bytes
@@ -271,10 +276,10 @@ class Client:
                 algorithm=hashes.SHA256(), length=32, salt=None, info=b"sts_handshake"
             ).derive(shared_secret)
 
-            # 5. Ativar a encriptação
+            # Ativar a encriptação
             self.fernet = Fernet(base64.urlsafe_b64encode(derived_key))
 
-            # 6. Assinar e Enviar Msg 3 (A framework send_packet vai encriptar isto automaticamente)
+            # Assinar e Enviar Msg 3 (A framework send_packet vai encriptar isto automaticamente)
             data_to_sign = client_dh_pub_bytes + server_dh_pub_bytes
             priv = self.client_priv_key
 
@@ -316,8 +321,8 @@ class Client:
                 self.handle_packet(packet)
 
             except Exception as e:
-                print(f"\n[-] Error: {e}")
-                os._exit(0)
+                print(f"\n[-] Erro ao processar pacote: {e}")
+                # Não fechar - pode ser um pacote corrompido ou erro pontual
 
     def send_packet(self, packet):
         serialized = serialize_packet(packet)
@@ -326,10 +331,11 @@ class Client:
         send_framed_data(self.client_socket, serialized)
 
     def handle_login(self):
+        session = PromptSession()
         # Garantir que estamos com sessão ativa
         if not self.username:
             print("Por favor, faça login.")
-            self.username = input("Username: ")
+            self.username = session.prompt("Username: ").strip()
             user_dir = os.path.join("client", self.username)
             self.contacts_path = os.path.join(user_dir, "contacts.json")
             self.contacts = self.load_contacts()
@@ -356,27 +362,45 @@ class Client:
     def get_sorted_contacts(self):
         # Retorna a lista de nomes de contactos ordenada pela última mensagem (mais recente primeiro)
         def get_last_timestamp(name):
-            messages = self.contacts[name]
-            if not messages:
+            contact_info = self.contacts.get(name, {})
+            history = contact_info.get("history", [])
+            if not history:
                 return "" # Sem mensagens -> fundo da lista
-            return messages[-1]["timestamp"]
+            return history[-1]["timestamp"]
         
         return sorted(self.contacts.keys(), key=get_last_timestamp, reverse=True)
+
+    def get_only_contacts(self):
+        """Retorna apenas os nomes de utilizadores que não são grupos."""
+        contacts_list = []
+        for name, info in self.contacts.items():
+            if not info.get("is_group", False):
+                contacts_list.append(name)
+        return sorted(contacts_list)
 
     def display_menu(self):
         if not logs:
             subprocess.run(["clear"], check=True)
-        print("="*30)
+            
+        print("\n" + "=" * 30)
         print(f" LOGADO COMO: {self.username}")
-        print("="*30)
+        print("=" * 30)
         print("0: Adicionar Contacto")
+        print("g: Criar Grupo")
         
+        # Listar contactos e grupos ordenados por atividade
         sorted_names = self.get_sorted_contacts()
+        self.menu_mapping = {}
         for i, name in enumerate(sorted_names):
-            messages = self.contacts[name]
-            unread_count = sum(1 for m in messages if not m.get("read", True))
-            unread_str = f" ({unread_count} novas)" if unread_count > 0 else ""
-            print(f"{i+1}: {name}{unread_str}")
+            info = self.contacts.get(name, {})
+            is_group = info.get("is_group", False)
+            history = info.get("history", [])
+            unread = sum(1 for m in history if not m.get("read", True))
+            
+            unread_str = f" ({unread} novas)" if unread > 0 else ""
+            label = f"[GRUPO] {name}" if is_group else name
+            print(f"{i+1}: {label}{unread_str}")
+            self.menu_mapping[str(i+1)] = name
             
         print("exit: Sair do programa")
         print("-" * 30)
@@ -401,7 +425,10 @@ class Client:
             
             if cert_bytes:
                 if new_contact not in self.contacts:
-                    self.contacts[new_contact] = []
+                    self.contacts[new_contact] = {
+                        "is_group": False,
+                        "history": []
+                    }
                     print(f"[+] Contacto '{new_contact}' adicionado.")
                 else:
                     print(f"[*] O contacto '{new_contact}' já existe.")
@@ -424,7 +451,8 @@ class Client:
         print(f" CHAT COM: {contact_name} (Digite '/back' para sair)")
         print("="*40)
         
-        history = self.contacts[contact_name]
+        info = self.contacts.get(contact_name, {})
+        history = info.get("history", [])
         if not history:
             print(" (Nenhuma mensagem)")
         else:
@@ -436,7 +464,8 @@ class Client:
     def open_chat(self, contact_name):
         self.current_chat = contact_name
         # Marcar todas como lidas ao entrar
-        for msg in self.contacts[contact_name]:
+        info = self.contacts.get(contact_name, {})
+        for msg in info.get("history", []):
             msg["read"] = True
             
         session = PromptSession()
@@ -452,22 +481,29 @@ class Client:
                     if choice.lower() == "/back":
                         break
                     elif choice:
-                        # Enviar mensagem
-                        self.send_encrypted_message(contact_name, choice)
-                        # Adicionar ao histórico local
-                        timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        self.contacts[contact_name].append({
-                            "sender": "me",
-                            "content": choice,
-                            "timestamp": timestamp,
-                            "read": True
-                        })
+                        # Identificar se é grupo
+                        info = self.contacts.get(contact_name, {})
+                        if info.get("is_group", False):
+                            self.send_group_message(contact_name, choice)
+                        else:
+                            # Enviar mensagem privada normal
+                            self.send_encrypted_message(contact_name, choice)
+                            # Adicionar ao histórico local
+                            timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                            info["history"].append({
+                                "sender": "me",
+                                "content": choice,
+                                "timestamp": timestamp,
+                                "read": True
+                            })
                         self.redraw_chat(contact_name)
                         
                 except EOFError:
                     break
                 except KeyboardInterrupt:
                     continue
+                except Exception as e:
+                    print(f"\n[-] Erro ao enviar mensagem: {e}")
         
         self.current_chat = None
 
@@ -488,6 +524,8 @@ class Client:
                             os._exit(0)
                         case "0":
                             self.handle_add_contact()
+                        case "g":
+                            self.handle_create_group()
                         case choice if choice.isdigit():
                             idx = int(choice) - 1
                             sorted_names = self.get_sorted_contacts()
@@ -556,6 +594,27 @@ class Client:
             debug_print(f"[*] Server requested {packet.count} more prekeys.")
             self.replenish_opks(packet.count)
 
+        elif isinstance(packet, GroupInfoPacket):
+            # Criar grupo nos contactos locais se não existir
+            if packet.group_name not in self.contacts:
+                self.contacts[packet.group_name] = {
+                    "is_group": True,
+                    "group_id": packet.group_id,
+                    "members": packet.members,
+                    "history": []
+                }
+                debug_print(f"[+] Novo grupo detetado: {packet.group_name}")
+                
+                # Injetar mensagem de boas-vindas
+                self.contacts[packet.group_name]["history"].append({
+                    "sender": "SISTEMA",
+                    "content": f"Bem-vindo ao grupo '{packet.group_name}'!",
+                    "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "read": False
+                })
+                self.save_contacts()
+                if self.current_chat is None: self.display_menu()
+
         elif isinstance(packet, EncryptedMessagePacket):
             try:
                 # Verify sender signature
@@ -594,36 +653,81 @@ class Client:
                 shared_key = self.x3dh.calculate_x3dh_recipient(
                     ik_b_priv, spk_b_priv, ik_a_pub, ek_a_pub, opk_b_priv
                 )
-                
-                debug_print(f"[*] Derived X3DH key (base64): {base64.urlsafe_b64encode(shared_key).decode()}")
-                f = Fernet(base64.urlsafe_b64encode(shared_key))
-                plaintext = f.decrypt(packet.ciphertext).decode()
 
-                debug_print(f"[*] Decrypted message from {sender_name}: {plaintext}")
+                if packet.group_id:
+                    # É uma mensagem de grupo. shared_key é a chave de transporte
+                    try:
+                        f_transport = Fernet(base64.urlsafe_b64encode(shared_key))
+                        msg_key = f_transport.decrypt(packet.group_key_encrypted)
+                        
+                        f_real = Fernet(msg_key)
+                        message_text = f_real.decrypt(packet.ciphertext).decode("utf-8")
+                        
+                        # Encontrar nome do grupo pelo ID usando os novos metadados
+                        group_target_name = None
+                        for name, info in self.contacts.items():
+                            if info.get("is_group") and info.get("group_id") == packet.group_id:
+                                group_target_name = name
+                                break
+                        
+                        if not group_target_name: group_target_name = f"GRUPO_{packet.group_id}"
+                        
+                        # Guardar no histórico do grupo
+                        timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        if group_target_name not in self.contacts:
+                            # Caso de receber msg de grupo sem ter recebido InfoPacket antes
+                            self.contacts[group_target_name] = {
+                                "is_group": True,
+                                "group_id": packet.group_id,
+                                "members": [], # Desconhecidos por agora
+                                "history": []
+                            }
+                        
+                        self.contacts[group_target_name]["history"].append({
+                            "sender": packet.sender_name or sender_name,
+                            "content": message_text,
+                            "timestamp": timestamp,
+                            "read": (group_target_name == self.current_chat)
+                        })
+                        
+                        if group_target_name == self.current_chat:
+                            self.redraw_chat(group_target_name)
+                        elif self.current_chat is None:
+                            self.display_menu()
+                    except Exception as e:
+                        debug_print(f"[-] Erro ao decifrar mensagem de grupo: {e}")
+                else:
+                    # Mensagem privada normal
+                    try:
+                        f_transport = Fernet(base64.urlsafe_b64encode(shared_key))
+                        msg_key = f_transport.decrypt(packet.group_key_encrypted)
+                        
+                        f_real = Fernet(msg_key)
+                        plaintext = f_real.decrypt(packet.ciphertext).decode("utf-8")
+                        
+                        if sender_name not in self.contacts:
+                            self.contacts[sender_name] = {
+                                "is_group": False,
+                                "history": []
+                            }
+                        
+                        timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        self.contacts[sender_name]["history"].append({
+                            "sender": sender_name,
+                            "content": plaintext,
+                            "timestamp": timestamp,
+                            "read": (sender_name == self.current_chat)
+                        })
+                        
+                        if sender_name == self.current_chat:
+                            self.redraw_chat(sender_name)
+                        elif self.current_chat is None:
+                            self.display_menu()
+                    except Exception as e:
+                        debug_print(f"[-] Erro ao decifrar mensagem privada: {e}")
                 
-                # Adicionar ao histórico
-                sender_name = sender_cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
-                
-                if sender_name not in self.contacts:
-                    self.contacts[sender_name] = []
-                
-                timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                is_read = (sender_name == self.current_chat)
-                
-                self.contacts[sender_name].append({
-                    "sender": sender_name,
-                    "content": plaintext,
-                    "timestamp": timestamp,
-                    "read": is_read
-                })
-                
-                # Formatação
-                if sender_name == self.current_chat:
-                    # Reescrever a página se o chat estiver aberto
-                    self.redraw_chat(self.current_chat)
-                elif self.current_chat is None:
-                    # Se estiver no menu, redesenha o menu com os novos contadores
-                    self.display_menu()
+                self.save_contacts()
+
 
             except Exception as e:
                 debug_print(f"\n[-] Failed to process EncryptedMessage: {e}")
@@ -638,6 +742,8 @@ class Client:
         return self.peer_certs.get(username)
 
     def get_prekey_bundle(self, username: str, timeout: int = 5) -> dict | None:
+        # Limpar cache para evitar reutilização de OPKs já consumidas
+        self.prekey_bundles.pop(username, None)
         ev = threading.Event()
         self.bundle_events[username] = ev
         self.send_packet(FetchPrekeyBundlePacket(username))
@@ -716,54 +822,148 @@ class Client:
         new_pubs = self.generate_opks(count)
         self._send_prekeys_bundle(new_pubs)
 
-    def send_encrypted_message(self, recipient: str, message: str):
-        # Fetch recipient prekey bundle
+    def handle_create_group(self):
+        session = PromptSession()
+        print("\n" + "-" * 30)
+        try:
+            group_name = session.prompt("Nome do grupo: ").strip()
+            if not group_name:
+                print("[-] Nome do grupo não pode ser vazio.")
+                return
+
+            print("Escolha os membros (apenas utilizadores individuais):")
+            available_contacts = self.get_only_contacts()
+            temp_mapping = {}
+            for i, name in enumerate(available_contacts):
+                print(f"{i+1}: {name}")
+                temp_mapping[str(i+1)] = name
+            
+            choices_str = session.prompt("Membros (ex: 1, 2): ").strip()
+            choices = choices_str.split(",")
+            members = []
+            for c in choices:
+                c = c.strip()
+                if c in temp_mapping:
+                    members.append(temp_mapping[c])
+            
+            if members:
+                self.send_packet(CreateGroupPacket(group_name, members))
+                print(f"[+] Pedido de criação de grupo '{group_name}' enviado.")
+            else:
+                print("[-] Nenhum membro válido selecionado.")
+        except KeyboardInterrupt:
+            pass
+
+    def _prepare_x3dh_header(self, recipient: str, ciphertext: bytes) -> tuple[bytes, bytes, bytes, bytes | None]:
+        """
+        Executa o handshake X3DH sender e prepara o cabeçalho.
+        Retorna (shared_key, ek_a_pub, signature, used_opk).
+        """
         bundle = self.get_prekey_bundle(recipient)
         if not bundle:
-            debug_print(f"[-] Could not obtain prekey bundle for {recipient}")
-            return
+            raise ValueError(f"Could not obtain prekey bundle for {recipient}")
 
+        ik_b = self.x3dh.deserialize_public_key(bundle["ik"])
+        spk_b = self.x3dh.deserialize_public_key(bundle["spk"])
+        opk_b = self.x3dh.deserialize_public_key(bundle["opk"]) if bundle["opk"] else None
+        
+        # Verificar assinatura do bundle
+        ik_b.verify(bundle["sig"], bundle["spk"], ec.ECDSA(hashes.SHA256()))
+        
+        # Gerar chave efémera EK_A
+        ek_a_priv = self.x3dh.generate_key_pair()
+        ek_a_pub_bytes = self.x3dh.serialize_public_key(ek_a_priv.public_key())
+        
+        # Calcular segredo partilhado
+        shared_key = self.x3dh.calculate_x3dh_sender(
+            self.client_priv_key, ek_a_priv, ik_b, spk_b, opk_b
+        )
+        
+        # Assinar o cabeçalho/mensagem
+        data_to_sign = ek_a_pub_bytes + ciphertext
+        if bundle["opk"]:
+            data_to_sign = ek_a_pub_bytes + bundle["opk"] + ciphertext
+            
+        signature = self.client_priv_key.sign(data_to_sign, ec.ECDSA(hashes.SHA256()))
+        
+        return shared_key, ek_a_pub_bytes, signature, bundle["opk"]
+
+    def send_encrypted_message(self, recipient: str, message: str):
         try:
-            ik_b = self.x3dh.deserialize_public_key(bundle["ik"])
-            spk_b = self.x3dh.deserialize_public_key(bundle["spk"])
-            opk_b = self.x3dh.deserialize_public_key(bundle["opk"]) if bundle["opk"] else None
+            # Gerar chave Fernet efémera para esta mensagem
+            msg_key = Fernet.generate_key()  # 44 bytes base64, pronto a usar diretamente
+            f = Fernet(msg_key)
+            message_ciphertext = f.encrypt(message.encode())
             
-            # Verify bundle signature
-            ik_b.verify(bundle["sig"], bundle["spk"], ec.ECDSA(hashes.SHA256()))
+            # Preparar X3DH para transportar a msg_key
+            shared_key, ek_a_pub, signature, opk = self._prepare_x3dh_header(recipient, message_ciphertext)
             
-            # Sender generates ephemeral key EK_A
-            ek_a_priv = self.x3dh.generate_key_pair()
-            ek_a_pub_bytes = self.x3dh.serialize_public_key(ek_a_priv.public_key())
-            
-            # Perform X3DH
-            shared_key = self.x3dh.calculate_x3dh_sender(
-                self.client_priv_key, ek_a_priv, ik_b, spk_b, opk_b
-            )
-            
-            debug_print(f"[*] Derived X3DH key (base64): {base64.urlsafe_b64encode(shared_key).decode()}")
-            
-            f = Fernet(base64.urlsafe_b64encode(shared_key))
-            ciphertext = f.encrypt(message.encode())
-            
-            # Sign the message (EK_A + OPK_B_bytes + ciphertext)
-            data_to_sign = ek_a_pub_bytes + ciphertext
-            if bundle["opk"]:
-                data_to_sign = ek_a_pub_bytes + bundle["opk"] + ciphertext
-                
-            sig = self.client_priv_key.sign(data_to_sign, ec.ECDSA(hashes.SHA256()))
+            # Cifrar a msg_key com a shared_key via Fernet
+            f_transport = Fernet(base64.urlsafe_b64encode(shared_key))
+            encrypted_msg_key = f_transport.encrypt(msg_key)
             
             pkt = EncryptedMessagePacket(
-                recipient, 
-                ek_a_pub_bytes, 
-                sig, 
-                self.client_cert_bytes, 
-                ciphertext, 
-                bundle["opk"]
+                recipient=recipient,
+                ek_a_bytes=ek_a_pub,
+                signature=signature,
+                sender_cert_bytes=self.client_cert_bytes,
+                ciphertext=message_ciphertext,
+                used_opk_bytes=opk,
+                group_key_encrypted=encrypted_msg_key # Reutilizamos este campo para transportar a chave
             )
             self.send_packet(pkt)
-
         except Exception as e:
             debug_print(f"[-] Failed to encrypt and send message via X3DH: {e}")
+
+    def send_group_message(self, group_name: str, message: str):
+        # Encontrar info do grupo
+        info = self.contacts.get(group_name, {})
+        group_id = info.get("group_id")
+        members = info.get("members", [])
+        
+        if group_id is None:
+            print("[-] Erro: ID do grupo não encontrado.")
+            return
+
+        # Gerar chave simétrica do grupo para esta mensagem
+        msg_key = Fernet.generate_key() 
+        f = Fernet(msg_key)
+        ciphertext = f.encrypt(message.encode("utf-8"))
+        
+        # Preparar cabeçalhos para cada membro
+        headers = {}
+        for member in members:
+            if member == self.username: continue
+            try:
+                shared_key, ek_a_pub, signature, opk = self._prepare_x3dh_header(member, ciphertext)
+                
+                # Cifrar msg_key para o membro usando a shared_key do X3DH
+                f_transport = Fernet(base64.urlsafe_b64encode(shared_key))
+                encrypted_msg_key = f_transport.encrypt(msg_key)
+                
+                # Usar GroupMessageHeader como fonte única de verdade da serialização
+                header = GroupMessageHeader(
+                    ek_a=ek_a_pub,
+                    signature=signature,
+                    sender_cert=self.client_cert_bytes,
+                    encrypted_msg_key=encrypted_msg_key,
+                    opk=opk
+                )
+                headers[member] = header.to_bytes()
+            except Exception as e:
+                debug_print(f"[-] Falha ao preparar chave para {member}: {e}")
+        
+        if headers:
+            self.send_packet(GroupMessagePacket(group_id, headers, ciphertext))
+            
+            timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            info["history"].append({
+                "sender": "EU",
+                "content": message,
+                "timestamp": timestamp,
+                "read": True
+            })
+            self.save_contacts()
 
 
 if __name__ == "__main__":

@@ -25,8 +25,13 @@ from utils.packets import (
     FetchPrekeyBundlePacket,
     PrekeyBundlePacket,
     PrekeyRequestPacket,
+    CreateGroupPacket,
+    GroupMessagePacket,
+    GroupMessageHeader,
+    GroupInfoPacket,
     MAX_OPKS,
     deserialize_packet,
+    _decode_bytes,
     recv_framed_data,
 )
 
@@ -227,6 +232,19 @@ class Server:
             print(f"[-] Handshake STS Failed: {e}")
             return False
 
+    def log_opk_inventory(self):
+        """Lista quantas OPKs cada cliente tem disponíveis."""
+        counts = self.database.get_all_opk_counts()
+        print("\n" + "="*40)
+        print("   INVENTÁRIO DE CHAVES (OPKs)   ")
+        print("-" * 40)
+        if not counts:
+            print("   Nenhum utilizador registado.   ")
+        else:
+            for user, count in counts.items():
+                print(f"   {user:<20} | {count:>3} chaves")
+        print("="*40 + "\n")
+
     def handle_packet(self, client_instance, packet_bytes):
         packet = deserialize_packet(packet_bytes, debug=True)
 
@@ -245,6 +263,7 @@ class Server:
                     return
             
             client_instance.username = packet.username
+            self.log_opk_inventory()
             
             # Guardar/Atualizar o certificado na BD (recebido durante o handshake STS)
             if client_instance.cert_bytes:
@@ -260,6 +279,61 @@ class Server:
             if packet.username in self.offline_messages:
                 for msg in self.offline_messages.pop(packet.username):
                     client_instance.send_packet(msg)
+
+        elif isinstance(packet, CreateGroupPacket):
+            if not client_instance.username: return
+            group_id = self.database.create_group(packet.group_name, client_instance.username, packet.members)
+            if group_id:
+                print(f"[+] Group '{packet.group_name}' (ID: {group_id}) created by {client_instance.username}")
+                # Notificar membros online
+                all_members = self.database.get_group_members(group_id)
+                info = GroupInfoPacket(group_id, packet.group_name, all_members)
+                for member in all_members:
+                    target = self.find_client(member)
+                    if target:
+                        target.send_packet(info)
+                    else:
+                        # Guardar para entregar quando o utilizador ficar online
+                        if member not in self.offline_messages:
+                            self.offline_messages[member] = []
+                        self.offline_messages[member].append(info)
+
+        elif isinstance(packet, GroupMessagePacket):
+            if not client_instance.username: return
+            members = self.database.get_group_members(packet.group_id)
+            
+            for m in members:
+                if m == client_instance.username: continue # Não enviar para o próprio
+                if m in packet.headers:
+                    h_data = packet.headers[m]
+                    # Construir o EncryptedMessagePacket
+                    
+                    try:
+                        # Usar GroupMessageHeader como fonte única de verdade da deserialização
+                        hdr = GroupMessageHeader.from_bytes(h_data)
+                            
+                        delivery = EncryptedMessagePacket(
+                            recipient=m,
+                            ek_a_bytes=hdr.ek_a,
+                            used_opk_bytes=hdr.opk,
+                            signature=hdr.signature,
+                            sender_cert_bytes=hdr.sender_cert,
+                            ciphertext=packet.ciphertext,
+                            group_id=packet.group_id,
+                            sender_name=client_instance.username,
+                            group_key_encrypted=hdr.encrypted_msg_key
+                        )
+                        
+                        target = self.find_client(m)
+                        if target:
+                            target.send_packet(delivery)
+                        else:
+                            # Guardar mensagem de grupo para entrega offline
+                            if m not in self.offline_messages:
+                                self.offline_messages[m] = []
+                            self.offline_messages[m].append(delivery)
+                    except Exception as e:
+                        print(f"[-] Erro ao processar cabeçalho de grupo para {m}: {e}")
 
         elif isinstance(packet, EncryptedMessagePacket):
             # Route opaque encrypted packet to recipient; store offline if not connected
@@ -292,6 +366,7 @@ class Server:
                     )
                     if success:
                         print(f"[+] {client_instance.username} prekeys updated.")
+                        self.log_opk_inventory()
                 except Exception as e:
                     print(f"[-] Erro ao processar Identity Key de {client_instance.username}: {e}")
 
@@ -308,6 +383,9 @@ class Server:
                 )
                 client_instance.send_packet(bundle_packet)
                 
+                # Reportar alteração no inventário (uma chave foi consumida)
+                self.log_opk_inventory()
+
                 # Se o stock de OPKs do destinatário estiver baixo, avisá-lo (se estiver online)
                 remaining = self.database.get_opk_count(packet.username)
                 if remaining < (MAX_OPKS):
@@ -316,8 +394,7 @@ class Server:
                         print(f"[*] Stock em queda para {packet.username} ({remaining}). Pedindo reposição...")
                         target.send_packet(PrekeyRequestPacket(MAX_OPKS - remaining))
             else:
-                print(f"[-] Prekey bundle not found for {packet.username}")
-                client_instance.send_packet(PrekeyBundlePacket(packet.username, b"", b"", b"", None))
+                print(f"[-] Prekey bundle not found for {packet.username} - não envia resposta")
 
         elif isinstance(packet, GetCertificatePacket):
             # Tentar encontrar online
