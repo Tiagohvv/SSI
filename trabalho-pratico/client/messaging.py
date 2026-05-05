@@ -274,6 +274,7 @@ class ClientMessagingMixin:
                             "is_group": False,
                             "history": []
                         }
+                        self.sync_contact_to_server(sender_name)
                     
                     timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     self.contacts[sender_name]["history"].append({

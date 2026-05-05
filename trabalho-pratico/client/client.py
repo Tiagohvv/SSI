@@ -38,6 +38,8 @@ from utils.packets import (
     GroupMessagePacket,
     GroupMessageHeader,
     GroupInfoPacket,
+    ContactsUpdatePacket,
+    ContactsListPacket,
     deserialize_packet,
     serialize_packet,
     _encode_bytes,
@@ -147,6 +149,14 @@ class Client(ClientUIMixin, ClientMessagingMixin):
 
     def save_contacts(self):
         storage.save_contacts(self.contacts_path, self.contacts)
+
+    def sync_contact_to_server(self, contact_name: str):
+        if not contact_name or contact_name == self.username:
+            return
+        try:
+            self.send_packet(ContactsUpdatePacket(contact_name))
+        except Exception as e:
+            debug_print(f"[-] Failed to sync contact '{contact_name}' to server: {e}")
 
 
     def start(self):
@@ -338,6 +348,15 @@ class Client(ClientUIMixin, ClientMessagingMixin):
                 })
                 self.save_contacts()
                 if self.current_chat is None: self.display_menu()
+
+        elif isinstance(packet, ContactsListPacket):
+            for name in packet.contacts:
+                if name not in self.contacts:
+                    self.contacts[name] = {
+                        "is_group": False,
+                        "history": []
+                    }
+            self.save_contacts()
 
         elif isinstance(packet, EncryptedMessagePacket):
             self.handle_encrypted_message(packet)

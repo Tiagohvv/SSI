@@ -112,6 +112,8 @@ class ClientUIMixin:
                         "is_group": False,
                         "history": []
                     }
+                    self.save_contacts()
+                    self.sync_contact_to_server(new_contact)
                     print(f"[+] Contacto '{new_contact}' adicionado.")
                 else:
                     print(f"[*] O contacto '{new_contact}' já existe.")
