@@ -70,6 +70,7 @@ class Client(ClientUIMixin, ClientMessagingMixin):
         self.client_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.fernet = None
         self.username = username
+        self.password: str | None = None
         self.auto_request_cert = auto_request_cert
 
         # peer cert cache and sync events
