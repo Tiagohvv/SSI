@@ -17,15 +17,7 @@ from cryptography.hazmat.primitives.asymmetric import padding, ec, rsa
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePrivateKey
-from prompt_toolkit import PromptSession
-from prompt_toolkit.patch_stdout import patch_stdout
-
-# Global debug flag
-logs = False
-
-def debug_print(message: str):
-    if logs:
-        print(message)
+from client.logger import debug_print, set_logs, get_logs
 
 from utils.packets import (
     LoginPacket,
@@ -52,9 +44,12 @@ from utils.packets import (
     recv_framed_data,
 )
 from utils.x3dh import X3DHManager
+import client.storage as storage
+from client.ui import ClientUIMixin
+from client.messaging import ClientMessagingMixin
 
 
-class Client:
+class Client(ClientUIMixin, ClientMessagingMixin):
     def __init__(
         self,
         host: str = "127.0.0.1",
@@ -89,58 +84,32 @@ class Client:
         self.root_ca = None
         self.contacts_path = None
         
-        # Determine per-user storage paths when defaults are not explicitly provided.
-        base_dir = "client"
-        if key_path is None or cert_path is None:
-            if self.username:
-                user_dir = os.path.join(base_dir, self.username)
-            else:
-                user_dir = os.path.join(base_dir, f"instance_{os.getpid()}_{int(time.time())}")
-            if key_path is None:
-                key_path = os.path.join(user_dir, "client.key")
-            if cert_path is None:
-                cert_path = os.path.join(user_dir, "client.crt")
+        # Determine per-user storage paths
+        user_dir = storage.get_user_dir(self.username)
+        if key_path is None:
+            key_path = storage.get_key_path(user_dir)
+        if cert_path is None:
+            cert_path = storage.get_cert_path(user_dir)
         if root_ca_path is None:
-            root_ca_path = os.path.join(base_dir, "root_ca.crt")
+            root_ca_path = storage.get_root_ca_path()
 
         self.key_path = key_path
         self.cert_path = cert_path
         self.root_ca_path = root_ca_path
-        
+
         # Contacts persistence
-        if self.username:
-            user_dir = os.path.dirname(self.key_path)
-            self.contacts_path = os.path.join(user_dir, "contacts.json")
-        self.contacts: dict[str, list[dict]] = self.load_contacts()
+        self.contacts_path = storage.get_contacts_path(os.path.dirname(self.key_path)) if self.username else None
+        self.contacts: dict[str, list[dict]] = storage.load_contacts(self.contacts_path)
         self.current_chat: str | None = None
 
         debug_print("[*] Loading client key and certificate...")
 
         # Load or generate private key
-        try:
-            with open(self.key_path, "rb") as f:
-                self.client_priv_key = serialization.load_pem_private_key(
-                    f.read(), password=None
-                )
-        except FileNotFoundError:
+        self.client_priv_key = storage.load_private_key(self.key_path)
+        if self.client_priv_key is None:
             # generate new EC private key for STS
-
             self.client_priv_key = ec.generate_private_key(ec.SECP256R1())
-            key_dir = os.path.dirname(self.key_path)
-            if key_dir:
-                os.makedirs(key_dir, exist_ok=True)
-            with open(self.key_path, "wb") as f:
-                f.write(
-                    self.client_priv_key.private_bytes(
-                        encoding=serialization.Encoding.PEM,
-                        format=serialization.PrivateFormat.PKCS8,
-                        encryption_algorithm=serialization.NoEncryption(),
-                    )
-                )
-            try:
-                os.chmod(self.key_path, 0o600)
-            except Exception:
-                pass
+            storage.save_private_key(self.key_path, self.client_priv_key)
 
         # Load or create a self-signed certificate (used for initial STS)
         try:
@@ -166,44 +135,18 @@ class Client:
             )
             cert = cert_builder.sign(self.client_priv_key, hashes.SHA256())
             cert_pem = cert.public_bytes(serialization.Encoding.PEM)
-            cert_dir = os.path.dirname(self.cert_path)
-            if cert_dir:
-                os.makedirs(cert_dir, exist_ok=True)
-            with open(self.cert_path, "wb") as f:
-                f.write(cert_pem)
-            try:
-                os.chmod(self.cert_path, 0o644)
-            except Exception:
-                pass
+            storage.save_certificate(self.cert_path, cert_pem)
             self.client_cert_bytes = cert_pem
         
         # Load X3DH Prekeys
         self.load_prekeys()
 
-        # Load CA Root (optional)
-        try:
-            with open(self.root_ca_path, "rb") as f:
-                self.root_ca = x509.load_pem_x509_certificate(f.read())
-        except FileNotFoundError:
-            self.root_ca = None
-
-    def load_contacts(self) -> dict[str, list[dict]]:
-        if self.contacts_path and os.path.exists(self.contacts_path):
-            try:
-                with open(self.contacts_path, "r") as f:
-                    return json.load(f)
-            except Exception as e:
-                print(f"[-] Erro ao carregar contactos: {e}")
-        return {}
+        # Load CA Root
+        self.root_ca = storage.load_root_ca(self.root_ca_path)
 
     def save_contacts(self):
-        if self.contacts_path:
-            try:
-                os.makedirs(os.path.dirname(self.contacts_path), exist_ok=True)
-                with open(self.contacts_path, "w") as f:
-                    json.dump(self.contacts, f)
-            except Exception as e:
-                debug_print(f"[-] Erro ao guardar contactos: {e}")
+        storage.save_contacts(self.contacts_path, self.contacts)
+
 
     def start(self):
         try:
@@ -317,7 +260,7 @@ class Client:
                 if self.fernet:
                     data = self.fernet.decrypt(data)
 
-                packet = deserialize_packet(data, debug=logs)
+                packet = deserialize_packet(data, debug=get_logs())
                 self.handle_packet(packet)
 
             except Exception as e:
@@ -330,233 +273,13 @@ class Client:
             serialized = self.fernet.encrypt(serialized)
         send_framed_data(self.client_socket, serialized)
 
-    def handle_login(self):
-        session = PromptSession()
-        # Garantir que estamos com sessão ativa
-        if not self.username:
-            print("Por favor, faça login.")
-            self.username = session.prompt("Username: ").strip()
-            user_dir = os.path.join("client", self.username)
-            self.contacts_path = os.path.join(user_dir, "contacts.json")
-            self.contacts = self.load_contacts()
 
-        # Enviar pacote de login ao servidor
-        packet = LoginPacket(self.username, "password")
-        self.send_packet(packet)
-        
-        if self.auto_request_cert:
-            try:
-                builder = x509.CertificateSigningRequestBuilder().subject_name(
-                    x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, self.username)])
-                )
-                csr = builder.sign(self.client_priv_key, hashes.SHA256())
-                csr_pem = csr.public_bytes(serialization.Encoding.PEM)
-                self.send_packet(CertificateRequestPacket(csr_pem))
-                debug_print("[+] Sent CSR to server for CA signing")
-            except Exception as e:
-                print(f"[-] Failed to send CSR: {e}")
-        
-        # Upload X3DH Prekeys
-        self.upload_prekeys()
-
-    def get_sorted_contacts(self):
-        # Retorna a lista de nomes de contactos ordenada pela última mensagem (mais recente primeiro)
-        def get_last_timestamp(name):
-            contact_info = self.contacts.get(name, {})
-            history = contact_info.get("history", [])
-            if not history:
-                return "" # Sem mensagens -> fundo da lista
-            return history[-1]["timestamp"]
-        
-        return sorted(self.contacts.keys(), key=get_last_timestamp, reverse=True)
-
-    def get_only_contacts(self):
-        """Retorna apenas os nomes de utilizadores que não são grupos."""
-        contacts_list = []
-        for name, info in self.contacts.items():
-            if not info.get("is_group", False):
-                contacts_list.append(name)
-        return sorted(contacts_list)
-
-    def display_menu(self):
-        if not logs:
-            subprocess.run(["clear"], check=True)
-            
-        print("\n" + "=" * 30)
-        print(f" LOGADO COMO: {self.username}")
-        print("=" * 30)
-        print("0: Adicionar Contacto")
-        print("g: Criar Grupo")
-        
-        # Listar contactos e grupos ordenados por atividade
-        sorted_names = self.get_sorted_contacts()
-        self.menu_mapping = {}
-        for i, name in enumerate(sorted_names):
-            info = self.contacts.get(name, {})
-            is_group = info.get("is_group", False)
-            history = info.get("history", [])
-            unread = sum(1 for m in history if not m.get("read", True))
-            
-            unread_str = f" ({unread} novas)" if unread > 0 else ""
-            label = f"[GRUPO] {name}" if is_group else name
-            print(f"{i+1}: {label}{unread_str}")
-            self.menu_mapping[str(i+1)] = name
-            
-        print("exit: Sair do programa")
-        print("-" * 30)
-
-    def handle_add_contact(self):
-        # Bloquear atualizações automáticas enquanto pedimos input
-        old_chat_state = self.current_chat
-        self.current_chat = "contactos"
-        
-        session = PromptSession()
-        try:
-            print("\n" + "-"*30)
-            new_contact = session.prompt("Username do novo contacto: ").strip()
-            print("-"*30)
-            
-            if not new_contact or new_contact == self.username:
-                self.current_chat = old_chat_state
-                return
-            
-            debug_print(f"[*] A verificar utilizador '{new_contact}' no servidor...")
-            cert_bytes = self.get_peer_cert(new_contact)
-            
-            if cert_bytes:
-                if new_contact not in self.contacts:
-                    self.contacts[new_contact] = {
-                        "is_group": False,
-                        "history": []
-                    }
-                    print(f"[+] Contacto '{new_contact}' adicionado.")
-                else:
-                    print(f"[*] O contacto '{new_contact}' já existe.")
-            else:
-                print(f"[-] Utilizador '{new_contact}' não encontrado.")
-            
-            # Pequena pausa para o utilizador ler o resultado
-            time.sleep(1.5)
-            
-        except KeyboardInterrupt:
-            pass
-            
-        self.current_chat = old_chat_state
-
-    def redraw_chat(self, contact_name):
-        # Limpar o terminal
-        if not logs:
-            subprocess.run(["clear"], check=True)
-        print("="*40)
-        print(f" CHAT COM: {contact_name} (Digite '/back' para sair)")
-        print("="*40)
-        
-        info = self.contacts.get(contact_name, {})
-        history = info.get("history", [])
-        if not history:
-            print(" (Nenhuma mensagem)")
-        else:
-            for msg in history:
-                sender = "EU" if msg["sender"] == "me" else msg["sender"]
-                print(f"[{msg['timestamp']}] {sender}: {msg['content']}")
-        print("-" * 40)
-
-    def open_chat(self, contact_name):
-        self.current_chat = contact_name
-        # Marcar todas como lidas ao entrar
-        info = self.contacts.get(contact_name, {})
-        for msg in info.get("history", []):
-            msg["read"] = True
-            
-        session = PromptSession()
-        
-        with patch_stdout():
-            # Desenho inicial da página
-            self.redraw_chat(contact_name)
-            
-            while True:
-                try:
-                    choice = session.prompt(f"[{contact_name}] >> ").strip()
-                    
-                    if choice.lower() == "/back":
-                        break
-                    elif choice:
-                        # Identificar se é grupo
-                        info = self.contacts.get(contact_name, {})
-                        if info.get("is_group", False):
-                            self.send_group_message(contact_name, choice)
-                        else:
-                            # Enviar mensagem privada normal
-                            self.send_encrypted_message(contact_name, choice)
-                            # Adicionar ao histórico local
-                            timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                            info["history"].append({
-                                "sender": "me",
-                                "content": choice,
-                                "timestamp": timestamp,
-                                "read": True
-                            })
-                        self.redraw_chat(contact_name)
-                        
-                except EOFError:
-                    break
-                except KeyboardInterrupt:
-                    continue
-                except Exception as e:
-                    print(f"\n[-] Erro ao enviar mensagem: {e}")
-        
-        self.current_chat = None
-
-    def input_loop(self):
-        self.handle_login()
-        session = PromptSession()
-
-        with patch_stdout():
-            while True:
-                try:
-                    self.display_menu()
-                    choice = session.prompt("Escolha uma opção: ").strip()
-
-                    match choice.lower():
-                        case "exit":
-                            print("[*] A guardar contactos e a sair...")
-                            self.save_contacts()
-                            os._exit(0)
-                        case "0":
-                            self.handle_add_contact()
-                        case "g":
-                            self.handle_create_group()
-                        case choice if choice.isdigit():
-                            idx = int(choice) - 1
-                            sorted_names = self.get_sorted_contacts()
-                            if 0 <= idx < len(sorted_names):
-                                self.open_chat(sorted_names[idx])
-                            else:
-                                print("[-] Opção inválida.")
-                        case "":
-                            continue
-                        case _:
-                            print("[-] Opção inválida. Use números ou 'exit'.")
-
-                except KeyboardInterrupt:
-                    self.save_contacts()
-                    break
-                except Exception as e:
-                    debug_print(f"[-] Erro no loop de interface: {e}")
 
     def handle_packet(self, packet):
         if isinstance(packet, CertificateResponsePacket):
             debug_print(f"\n[+] Received Signed Certificate!")
             try:
-                cert_dir = os.path.dirname(self.cert_path)
-                if cert_dir:
-                    os.makedirs(cert_dir, exist_ok=True)
-                with open(self.cert_path, "wb") as f:
-                    f.write(packet.certificate_bytes)
-                try:
-                    os.chmod(self.cert_path, 0o644)
-                except Exception:
-                    pass
+                storage.save_certificate(self.cert_path, packet.certificate_bytes)
                 self.client_cert_bytes = packet.certificate_bytes
                 debug_print(f"[+] Saved to '{self.cert_path}'")
             except Exception as e:
@@ -752,38 +475,23 @@ class Client:
 
     def load_prekeys(self):
         user_dir = os.path.dirname(self.key_path)
-        spk_path = os.path.join(user_dir, "spk.key")
-        opks_path = os.path.join(user_dir, "opks.json")
+        spk_path = storage.get_spk_path(user_dir)
+        opks_path = storage.get_opks_path(user_dir)
 
-        try:
-            with open(spk_path, "rb") as f:
-                self.spk_priv = self.x3dh.deserialize_private_key(f.read())
-            
-            if os.path.exists(opks_path):
-                with open(opks_path, "r") as f:
-                    opks_data = json.load(f)
-                    for pub_b64, priv_pem in opks_data.items():
-                        pub_bytes = base64.b64decode(pub_b64)
-                        self.opks_priv[pub_bytes] = self.x3dh.deserialize_private_key(priv_pem.encode())
+        self.spk_priv = storage.load_spk(spk_path, self.x3dh)
+        if self.spk_priv is not None:
+            self.opks_priv = storage.load_opks(opks_path, self.x3dh)
             debug_print("[*] Loaded existing X3DH prekeys.")
-        except FileNotFoundError:
+        else:
             debug_print("[*] No file of prekeys found. Creating the files.")
             self.spk_priv = self.x3dh.generate_key_pair()
-            with open(spk_path, "wb") as f:
-                f.write(self.x3dh.serialize_private_key(self.spk_priv))
-            
+            storage.save_spk(spk_path, self.spk_priv, self.x3dh)
             self.save_opks()
 
     def save_opks(self):
         user_dir = os.path.dirname(self.key_path)
-        opks_path = os.path.join(user_dir, "opks.json")
-        opks_data = {}
-        for pub_bytes, priv_key in self.opks_priv.items():
-            pub_b64 = base64.b64encode(pub_bytes).decode()
-            priv_pem = self.x3dh.serialize_private_key(priv_key).decode()
-            opks_data[pub_b64] = priv_pem
-        with open(opks_path, "w") as f:
-            json.dump(opks_data, f, indent=4)
+        opks_path = storage.get_opks_path(user_dir)
+        storage.save_opks(opks_path, self.opks_priv, self.x3dh)
 
     def _send_prekeys_bundle(self, opks_list: list[bytes]):
         """Helper interno para assinar e enviar o bundle de prekeys para o servidor."""
@@ -822,148 +530,6 @@ class Client:
         new_pubs = self.generate_opks(count)
         self._send_prekeys_bundle(new_pubs)
 
-    def handle_create_group(self):
-        session = PromptSession()
-        print("\n" + "-" * 30)
-        try:
-            group_name = session.prompt("Nome do grupo: ").strip()
-            if not group_name:
-                print("[-] Nome do grupo não pode ser vazio.")
-                return
-
-            print("Escolha os membros (apenas utilizadores individuais):")
-            available_contacts = self.get_only_contacts()
-            temp_mapping = {}
-            for i, name in enumerate(available_contacts):
-                print(f"{i+1}: {name}")
-                temp_mapping[str(i+1)] = name
-            
-            choices_str = session.prompt("Membros (ex: 1, 2): ").strip()
-            choices = choices_str.split(",")
-            members = []
-            for c in choices:
-                c = c.strip()
-                if c in temp_mapping:
-                    members.append(temp_mapping[c])
-            
-            if members:
-                self.send_packet(CreateGroupPacket(group_name, members))
-                print(f"[+] Pedido de criação de grupo '{group_name}' enviado.")
-            else:
-                print("[-] Nenhum membro válido selecionado.")
-        except KeyboardInterrupt:
-            pass
-
-    def _prepare_x3dh_header(self, recipient: str, ciphertext: bytes) -> tuple[bytes, bytes, bytes, bytes | None]:
-        """
-        Executa o handshake X3DH sender e prepara o cabeçalho.
-        Retorna (shared_key, ek_a_pub, signature, used_opk).
-        """
-        bundle = self.get_prekey_bundle(recipient)
-        if not bundle:
-            raise ValueError(f"Could not obtain prekey bundle for {recipient}")
-
-        ik_b = self.x3dh.deserialize_public_key(bundle["ik"])
-        spk_b = self.x3dh.deserialize_public_key(bundle["spk"])
-        opk_b = self.x3dh.deserialize_public_key(bundle["opk"]) if bundle["opk"] else None
-        
-        # Verificar assinatura do bundle
-        ik_b.verify(bundle["sig"], bundle["spk"], ec.ECDSA(hashes.SHA256()))
-        
-        # Gerar chave efémera EK_A
-        ek_a_priv = self.x3dh.generate_key_pair()
-        ek_a_pub_bytes = self.x3dh.serialize_public_key(ek_a_priv.public_key())
-        
-        # Calcular segredo partilhado
-        shared_key = self.x3dh.calculate_x3dh_sender(
-            self.client_priv_key, ek_a_priv, ik_b, spk_b, opk_b
-        )
-        
-        # Assinar o cabeçalho/mensagem
-        data_to_sign = ek_a_pub_bytes + ciphertext
-        if bundle["opk"]:
-            data_to_sign = ek_a_pub_bytes + bundle["opk"] + ciphertext
-            
-        signature = self.client_priv_key.sign(data_to_sign, ec.ECDSA(hashes.SHA256()))
-        
-        return shared_key, ek_a_pub_bytes, signature, bundle["opk"]
-
-    def send_encrypted_message(self, recipient: str, message: str):
-        try:
-            # Gerar chave Fernet efémera para esta mensagem
-            msg_key = Fernet.generate_key()  # 44 bytes base64, pronto a usar diretamente
-            f = Fernet(msg_key)
-            message_ciphertext = f.encrypt(message.encode())
-            
-            # Preparar X3DH para transportar a msg_key
-            shared_key, ek_a_pub, signature, opk = self._prepare_x3dh_header(recipient, message_ciphertext)
-            
-            # Cifrar a msg_key com a shared_key via Fernet
-            f_transport = Fernet(base64.urlsafe_b64encode(shared_key))
-            encrypted_msg_key = f_transport.encrypt(msg_key)
-            
-            pkt = EncryptedMessagePacket(
-                recipient=recipient,
-                ek_a_bytes=ek_a_pub,
-                signature=signature,
-                sender_cert_bytes=self.client_cert_bytes,
-                ciphertext=message_ciphertext,
-                used_opk_bytes=opk,
-                group_key_encrypted=encrypted_msg_key # Reutilizamos este campo para transportar a chave
-            )
-            self.send_packet(pkt)
-        except Exception as e:
-            debug_print(f"[-] Failed to encrypt and send message via X3DH: {e}")
-
-    def send_group_message(self, group_name: str, message: str):
-        # Encontrar info do grupo
-        info = self.contacts.get(group_name, {})
-        group_id = info.get("group_id")
-        members = info.get("members", [])
-        
-        if group_id is None:
-            print("[-] Erro: ID do grupo não encontrado.")
-            return
-
-        # Gerar chave simétrica do grupo para esta mensagem
-        msg_key = Fernet.generate_key() 
-        f = Fernet(msg_key)
-        ciphertext = f.encrypt(message.encode("utf-8"))
-        
-        # Preparar cabeçalhos para cada membro
-        headers = {}
-        for member in members:
-            if member == self.username: continue
-            try:
-                shared_key, ek_a_pub, signature, opk = self._prepare_x3dh_header(member, ciphertext)
-                
-                # Cifrar msg_key para o membro usando a shared_key do X3DH
-                f_transport = Fernet(base64.urlsafe_b64encode(shared_key))
-                encrypted_msg_key = f_transport.encrypt(msg_key)
-                
-                # Usar GroupMessageHeader como fonte única de verdade da serialização
-                header = GroupMessageHeader(
-                    ek_a=ek_a_pub,
-                    signature=signature,
-                    sender_cert=self.client_cert_bytes,
-                    encrypted_msg_key=encrypted_msg_key,
-                    opk=opk
-                )
-                headers[member] = header.to_bytes()
-            except Exception as e:
-                debug_print(f"[-] Falha ao preparar chave para {member}: {e}")
-        
-        if headers:
-            self.send_packet(GroupMessagePacket(group_id, headers, ciphertext))
-            
-            timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            info["history"].append({
-                "sender": "EU",
-                "content": message,
-                "timestamp": timestamp,
-                "read": True
-            })
-            self.save_contacts()
 
 
 if __name__ == "__main__":
@@ -980,9 +546,9 @@ if __name__ == "__main__":
 
     # Update global logs flag
     if args.logs.lower() == "true":
-        logs = True
+        set_logs(True)
     else:
-        logs = False
+        set_logs(False)
 
     Client(
         host=args.host,
