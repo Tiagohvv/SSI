@@ -29,6 +29,8 @@ from utils.packets import (
     GroupMessagePacket,
     GroupMessageHeader,
     GroupInfoPacket,
+    ContactsUpdatePacket,
+    ContactsListPacket,
     MAX_OPKS,
     deserialize_packet,
     _decode_bytes,
@@ -286,6 +288,10 @@ class Server:
                 for msg in self.offline_messages.pop(packet.username):
                     client_instance.send_packet(msg)
 
+            # Enviar lista de contactos persistidos
+            contacts = self.database.get_contacts(packet.username)
+            client_instance.send_packet(ContactsListPacket(contacts))
+
         elif isinstance(packet, CreateGroupPacket):
             if not client_instance.username: return
             group_id = self.database.create_group(packet.group_name, client_instance.username, packet.members)
@@ -421,6 +427,10 @@ class Server:
 
         elif isinstance(packet, CertificateRequestPacket):
             self.handle_csr(client_instance, packet)
+
+        elif isinstance(packet, ContactsUpdatePacket):
+            if client_instance.username:
+                self.database.add_contact(client_instance.username, packet.contact_username)
 
     def handle_csr(self, client_instance, packet):
         print(f"[*] Processing CSR for {client_instance.username}...")

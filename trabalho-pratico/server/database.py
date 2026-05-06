@@ -77,6 +77,17 @@ class Database:
                     FOREIGN KEY(user_id) REFERENCES users(id)
                 )
             """)
+
+            # Tabela de Contactos
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS contacts (
+                    user_id INTEGER,
+                    contact_user_id INTEGER,
+                    PRIMARY KEY (user_id, contact_user_id),
+                    FOREIGN KEY(user_id) REFERENCES users(id),
+                    FOREIGN KEY(contact_user_id) REFERENCES users(id)
+                )
+            """)
             self.conn.commit()
         except sqlite3.Error as e:
             print(f"[ERRO DB] Falha ao criar tabelas: {e}")
@@ -325,3 +336,45 @@ class Database:
                 WHERE gm.user_id = ?
             """, (user_id,))
             return [dict(row) for row in cursor.fetchall()]
+
+    def add_contact(self, username: str, contact_username: str) -> bool:
+        """Adiciona um contacto à lista do utilizador."""
+        user_id = self.get_user_id(username)
+        contact_id = self.get_user_id(contact_username)
+        if not user_id or not contact_id:
+            return False
+
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute(
+                    "INSERT OR IGNORE INTO contacts (user_id, contact_user_id) VALUES (?, ?)",
+                    (user_id, contact_id),
+                )
+                self.conn.commit()
+                return True
+            except sqlite3.Error as e:
+                print(f"[ERRO DB] Falha ao adicionar contacto: {e}")
+                return False
+
+    def get_contacts(self, username: str) -> list[str]:
+        """Retorna a lista de contactos de um utilizador."""
+        user_id = self.get_user_id(username)
+        if not user_id:
+            return []
+
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute(
+                    """
+                    SELECT u.username FROM users u
+                    JOIN contacts c ON u.id = c.contact_user_id
+                    WHERE c.user_id = ?
+                    """,
+                    (user_id,),
+                )
+                return [row["username"] for row in cursor.fetchall()]
+            except sqlite3.Error as e:
+                print(f"[ERRO DB] Falha ao obter contactos: {e}")
+                return []

@@ -22,6 +22,8 @@ class PacketType(Enum):
     CreateGroup = 19
     GroupMessage = 20
     GroupInfo = 21
+    ContactsUpdate = 22
+    ContactsList = 23
 
 
 def _encode_bytes(b: bytes) -> bytes:
@@ -524,6 +526,41 @@ class GroupInfoPacket:
         return GroupInfoPacket(group_id, gn_bytes.decode("utf-8"), members)
 
 
+class ContactsUpdatePacket:
+    def __init__(self, contact_username: str):
+        self.contact_username = contact_username
+
+    def serialize(self) -> bytes:
+        return _encode_bytes(self.contact_username.encode("utf-8"))
+
+    @staticmethod
+    def deserialize(data: bytes):
+        name_bytes, _ = _decode_bytes(data, 0)
+        return ContactsUpdatePacket(name_bytes.decode("utf-8"))
+
+
+class ContactsListPacket:
+    def __init__(self, contacts: list[str]):
+        self.contacts = contacts
+
+    def serialize(self) -> bytes:
+        payload = len(self.contacts).to_bytes(4, "big")
+        for name in self.contacts:
+            payload += _encode_bytes(name.encode("utf-8"))
+        return payload
+
+    @staticmethod
+    def deserialize(data: bytes):
+        offset = 0
+        count = int.from_bytes(data[offset : offset + 4], "big")
+        offset += 4
+        contacts = []
+        for _ in range(count):
+            name_bytes, offset = _decode_bytes(data, offset)
+            contacts.append(name_bytes.decode("utf-8"))
+        return ContactsListPacket(contacts)
+
+
 _PACKET_TYPE_MAP: dict[type, PacketType] = {
     LoginPacket:               PacketType.Login,
     STSClientHelloPacket:      PacketType.STSClientHello,
@@ -541,6 +578,8 @@ _PACKET_TYPE_MAP: dict[type, PacketType] = {
     CreateGroupPacket:         PacketType.CreateGroup,
     GroupMessagePacket:        PacketType.GroupMessage,
     GroupInfoPacket:           PacketType.GroupInfo,
+    ContactsUpdatePacket:       PacketType.ContactsUpdate,
+    ContactsListPacket:         PacketType.ContactsList,
 }
 
 
@@ -568,6 +607,8 @@ _DESERIALIZE_MAP: dict[int, type] = {
     PacketType.CreateGroup.value:       CreateGroupPacket,
     PacketType.GroupMessage.value:      GroupMessagePacket,
     PacketType.GroupInfo.value:         GroupInfoPacket,
+    PacketType.ContactsUpdate.value:    ContactsUpdatePacket,
+    PacketType.ContactsList.value:      ContactsListPacket,
 }
 
 

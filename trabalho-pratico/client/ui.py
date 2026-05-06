@@ -15,16 +15,20 @@ import client.storage as storage
 class ClientUIMixin:
     def handle_login(self):
         session = PromptSession()
+        password = ""
         # Garantir que estamos com sessão ativa
         if not self.username:
             print("Por favor, faça login.")
             self.username = session.prompt("Username: ").strip()
+            password = session.prompt("Password: ", is_password=True).strip()
             user_dir = storage.get_user_dir(self.username)
             self.contacts_path = storage.get_contacts_path(user_dir)
             self.contacts = storage.load_contacts(self.contacts_path)
+        else:
+            password = session.prompt("Password: ", is_password=True).strip()
 
         # Enviar pacote de login ao servidor
-        packet = LoginPacket(self.username, "password")
+        packet = LoginPacket(self.username, password)
         self.send_packet(packet)
         
         if self.auto_request_cert:
@@ -112,6 +116,8 @@ class ClientUIMixin:
                         "is_group": False,
                         "history": []
                     }
+                    self.save_contacts()
+                    self.sync_contact_to_server(new_contact)
                     print(f"[+] Contacto '{new_contact}' adicionado.")
                 else:
                     print(f"[*] O contacto '{new_contact}' já existe.")
