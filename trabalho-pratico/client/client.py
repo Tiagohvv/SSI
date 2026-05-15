@@ -2,30 +2,21 @@
 import argparse
 import socket
 import threading
-import sys
-import subprocess
 import os
-import time
 import base64
 import datetime
-import json
-import select
 from cryptography import x509
 from cryptography.x509.oid import NameOID
 from cryptography.hazmat.primitives import serialization, hashes
 from cryptography.hazmat.primitives.asymmetric import padding, ec, rsa
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.fernet import Fernet
-from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePrivateKey
 from client.logger import debug_print, set_logs, get_logs
 
 from utils.packets import (
-    LoginPacket,
     EncryptedMessagePacket,
     GetCertificatePacket,
     PeerCertificatePacket,
-    CertificateRequestPacket,
     STSClientHelloPacket,
     STSServerResponsePacket,
     STSClientVerifyPacket,
@@ -34,15 +25,11 @@ from utils.packets import (
     FetchPrekeyBundlePacket,
     PrekeyBundlePacket,
     PrekeyRequestPacket,
-    CreateGroupPacket,
-    GroupMessagePacket,
-    GroupMessageHeader,
     GroupInfoPacket,
     ContactsUpdatePacket,
     ContactsListPacket,
     deserialize_packet,
     serialize_packet,
-    _encode_bytes,
     send_framed_data,
     recv_framed_data,
 )
@@ -62,8 +49,6 @@ class Client(ClientUIMixin, ClientMessagingMixin):
         root_ca_path: str | None = None,
         username: str | None = None,
         auto_request_cert: bool = False,
-        peer_certs: dict[str, bytes] | None = None,
-        cert_events: dict[str, threading.Event] | None = None,
     ):
         self.host = host
         self.port = port
@@ -440,11 +425,6 @@ class Client(ClientUIMixin, ClientMessagingMixin):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Start chat client with per-client certificates")
-    parser.add_argument("--key", default=None, help="Path to client private key PEM (default: per-user path)")
-    parser.add_argument("--cert", default=None, help="Path to client certificate PEM (default: per-user path)")
-    parser.add_argument("--root", default=None, help="Path to root CA certificate PEM (default: client/root_ca.crt)")
-    parser.add_argument("--host", default="127.0.0.1", help="Server host")
-    parser.add_argument("--port", default=5000, type=int, help="Server port")
     parser.add_argument("--name", default=None, help="Optional username used when generating self-signed cert or CSR subject")
     parser.add_argument("--auto-request-cert", action="store_true", help="Request CA-signed certificate from server after login via CSR")
     parser.add_argument("--logs", type=str, default="False", help="Enable debug logs (True/False)")
@@ -457,11 +437,6 @@ if __name__ == "__main__":
         set_logs(False)
 
     Client(
-        host=args.host,
-        port=args.port,
-        key_path=args.key,
-        cert_path=args.cert,
-        root_ca_path=args.root,
         username=args.name,
         auto_request_cert=args.auto_request_cert,
     ).start()
