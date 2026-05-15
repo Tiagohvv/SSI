@@ -31,30 +31,35 @@
 
 ## Introdução
 
-O presente relatório descreve o desenvolvimento de um serviço de mensagens E2EE (End-to-End Encrypted) implementado em Python, relativo ao Trabalho Prático da Unidade Curricular de Segurança em Sistemas Informáticos. O objetivo deste projeto é criar um sistema de comunicação seguro, onde as mensagens trocadas entre os utilizadores são cifradas de ponta a ponta, garantindo a confidencialidade e a integridade das comunicações.
+O relatório descreve o desenvolvimento de um serviço de mensagens E2EE (End-to-End Encrypted) implementado em Python, relativo ao Trabalho Prático da Unidade Curricular de Segurança em Sistemas Informáticos. O objetivo deste projeto é criar um sistema de comunicação seguro, onde as mensagens trocadas entre os utilizadores são cifradas de ponta a ponta, garantindo a confidencialidade e a integridade das comunicações.
 
 ## Arquitetura do Sistema
 
-O sistema baseia-se num modelo cliente-servidor, onde o servidor atua como ponto central de coordenação e o cliente como a interface de cada utilizador. Esta arquitetura permite a descoberta de utilizadores, a entrega de mensagens e a sincronização de contactos, sem retirar ao cliente a responsabilidade pela cifragem de ponta a ponta.
+O sistema baseia-se num modelo cliente-servidor, onde o servidor atua como intermediário e o cliente como a interface de cada utilizador. Esta arquitetura permite a identificação de utilizadores, a entrega de mensagens e a sincronização de contactos, sem retirar ao cliente a responsabilidade pela cifragem de ponta a ponta.
 
-O servidor funciona continuamente à espera de ligações TCP. A sua responsabilidade é autenticar sessões, manter a informação necessária para encaminhamento, guardar certificados, disponibilizar bundles de prekeys, gerir contactos e grupos, e manter filas temporárias para destinatários offline. O servidor conhece metadados necessários ao funcionamento do sistema, mas não precisa de conhecer o conteúdo das mensagens entre utilizadores.
+O servidor funciona continuamente à espera de ligações TCP. A sua responsabilidade é autenticar sessões, manter a informação necessária para encaminhamento, guardar certificados, distribuir chaves, gerir contactos e grupos, e manter filas temporárias para destinatários offline. O servidor conhece metadados necessários ao funcionamento do sistema, mas não precisa de conhecer o conteúdo das mensagens entre utilizadores.
 
-Cada cliente representa uma identidade de utilizador. Após estabelecer uma sessão segura com o servidor, o cliente permite adicionar contactos, abrir conversas, criar grupos e enviar ou receber mensagens. A identidade do utilizador é associada a uma chave privada local, a um certificado e a material criptográfico usado para permitir que outros utilizadores lhe enviem mensagens mesmo quando não se encontra online.
+Cada cliente está associado a um utilizador. Após estabelecer uma sessão segura com o servidor, a aplicação permite gerir contactos, participar em grupos e trocar mensagens cifradas. Para garantir a segurança, o utilizador possui uma chave privada local, um certificado e material criptográfico que permite a receção de mensagens mesmo quando não se encontra online.
 
-A comunicação foi desenhada para separar três planos diferentes: a ligação segura cliente-servidor, que protege comandos e pedidos ao servidor; a comunicação end-to-end entre utilizadores, que protege o conteúdo das mensagens; e a persistência local ou no servidor, que guarda apenas a informação necessária para retomar conversas, contactos e entregas pendentes.
+A comunicação foi desenhada para separar três planos diferentes:
+- **Ligação segura cliente-servidor**: protege os comandos e pedidos enviados ao servidor;
+- **Comunicação end-to-end entre utilizadores**: assegura a proteção do conteúdo das mensagens;
+- **Persistência local e no servidor**: guarda a informação estritamente necessária para retomar conversas, contactos e entregas pendentes.
 
 
 ## Implementação
 
 ### Comunicação servidor-cliente
 
-A comunicação entre o cliente e o servidor segue um modelo cliente-servidor clássico, baseado em sockets TCP. O TCP foi escolhido por ser um protocolo orientado à ligação, com entrega ordenada dos bytes e retransmissão em caso de perdas. No entanto, como o TCP apenas fornece um fluxo contínuo de bytes, a aplicação define a sua própria estrutura de mensagens através de um mecanismo de framing: antes de cada pacote é enviado o tamanho do conteúdo, permitindo ao recetor saber quantos bytes deve ler para reconstruir a mensagem completa.
+A comunicação utiliza sockets TCP, sobre os quais foi implementado um método de delimitação de mensagens ao nível da aplicação. Este método consiste no envio do comprimento de cada pacote antes do conteúdo, permitindo a reconstrução precisa dos dados no recetor.
 
-Esta separação é importante porque a segurança da aplicação não deve depender apenas da ligação TCP. O socket fornece o canal de transporte, mas a confidencialidade e a autenticação são tratadas ao nível da aplicação. Assim, após o estabelecimento da ligação, cliente e servidor executam um protocolo de negociação de chave para criar uma chave de sessão. A partir desse momento, os pacotes trocados neste canal passam a ser cifrados, impedindo que um atacante que observe a rede consiga interpretar comandos, pedidos de certificados, pedidos de prekeys, sincronização de contactos ou mensagens encaminhadas.
+A segurança da aplicação foi desenhada para ser independente do canal de transporte. Assim a confidencialidade e a autenticação são tratadas ao nível da aplicação. Após o estabelecimento da ligação, cliente e servidor negociam uma chave de sessão que passa a cifrar toda a comunicação. Isto impede que um atacante consiga intercetar comandos ou mensagens encaminhadas pelo servidor.
 
-Cada cliente ligado é representado por uma instância própria no servidor, onde são guardados dados como o nome de utilizador, o socket correspondente, a chave de sessão e o certificado apresentado pelo cliente. Isto permite ao servidor distinguir utilizadores, encaminhar pacotes para o destinatário correto e guardar mensagens quando o destinatário não se encontra online.
+Cada cliente ligado é representado por uma instância própria no servidor, onde são guardados dados como o nome de utilizador, o socket correspondente, a chave de sessão e o certificado apresentado pelo cliente. Assim, o servidor consegue distinguir utilizadores, encaminhar pacotes para o destinatário correto e guardar mensagens quando o destinatário não se encontra online.
 
-Mesmo existindo uma ligação segura entre cada cliente e o servidor, o sistema foi desenhado para que as mensagens entre utilizadores possam continuar cifradas de ponta a ponta. Ou seja, o servidor encaminha os pacotes, mas não necessita de conhecer o conteúdo da mensagem final. Esta distinção entre segurança de transporte e segurança end-to-end é essencial: a primeira protege a comunicação cliente-servidor, enquanto a segunda protege o conteúdo entre remetente e destinatário.
+Mesmo existindo uma ligação segura entre cada cliente e o servidor, o sistema foi desenhado para que as mensagens entre utilizadores possam continuar cifradas de ponta a ponta. Ou seja, o servidor encaminha os pacotes, mas não necessita de conhecer o conteúdo da mensagem final. Esta separação é essencial: o transporte isola a ligação ao servidor e a cifragem end-to-end protege o conteúdo entre utilizadores.
+
+<!-- Revisto até aqui (está bom para trás) -->
 
 ### Protocolo Station-To-Station
 
@@ -62,7 +67,7 @@ O protocolo Station-To-Station (STS) é um protocolo de acordo de chaves autenti
 
 No projeto, o cliente começa por gerar uma chave efémera de curva elíptica e envia a sua chave pública ao servidor. O servidor gera também uma chave efémera, calcula o segredo partilhado com a chave pública recebida e assina a concatenação das chaves públicas Diffie-Hellman. De seguida, envia ao cliente a sua chave pública efémera, o seu certificado e a assinatura. O cliente verifica a assinatura usando a chave pública presente no certificado do servidor. Se a verificação for bem-sucedida, o cliente sabe que a chave Diffie-Hellman recebida pertence efetivamente ao servidor esperado.
 
-Depois disso, ambos os lados derivam uma chave simétrica a partir do segredo partilhado usando HKDF com SHA-256. Esta derivação transforma o segredo bruto produzido pelo ECDH numa chave adequada para cifragem simétrica. Essa chave passa a proteger os pacotes seguintes da sessão com cifragem autenticada.
+Depois disso, ambos os lados derivam uma chave simétrica a partir do segredo partilhado usando HKDF com SHA-256. Esta derivação transforma o segredo bruto produzido pelo ECDH numa chave adequada para cifragem simétrica através de Fernet. Esta tecnologia utiliza AES-CBC com HMAC-SHA256, garantindo que qualquer modificação nos pacotes durante o transporte seja imediatamente detetada através da verificação da assinatura HMAC.
 
 Na última fase do protocolo, o cliente envia ao servidor o seu certificado e uma assinatura sobre as chaves Diffie-Hellman usadas na negociação. Esta mensagem já é enviada dentro do canal cifrado. O servidor verifica a assinatura com a chave pública do certificado do cliente, confirmando que o cliente possui a chave privada correspondente. Desta forma, o protocolo fornece autenticação mútua e cria uma chave de sessão que não é enviada pela rede.
 
@@ -96,7 +101,7 @@ Quando um utilizador inicia sessão, disponibiliza ao servidor a sua signed prek
 
 Ao enviar uma mensagem, o remetente pede ao servidor o bundle de prekeys do destinatário. Esse bundle contém a identity key pública, a signed prekey pública, a assinatura da signed prekey e, se ainda existir stock, uma one-time prekey. O remetente valida a assinatura da signed prekey e gera uma chave efémera própria. A chave final resulta da combinação de vários segredos Diffie-Hellman: identity key do remetente com signed prekey do destinatário, chave efémera do remetente com identity key do destinatário, chave efémera do remetente com signed prekey do destinatário e, quando disponível, chave efémera do remetente com one-time prekey do destinatário.
 
-A chave derivada deste processo não é usada diretamente como texto da mensagem. A mensagem é cifrada com uma chave simétrica própria, usando cifragem autenticada. A chave dessa mensagem é depois protegida com a chave derivada pelo X3DH. Isto separa a cifragem do conteúdo da negociação de segredo, permite transportar mensagens privadas e de grupo com a mesma base criptográfica e limita o impacto de cada chave ao contexto da mensagem correspondente.
+A chave derivada deste processo não é usada diretamente como texto da mensagem. A mensagem é cifrada com uma chave simétrica própria usando AES-GCM, um modo de cifragem autenticada (AEAD) que protege tanto a confidencialidade como a integridade do conteúdo. A chave dessa mensagem é depois protegida com a chave derivada pelo X3DH. Isto separa a cifragem do conteúdo da negociação de segredo, permite transportar mensagens privadas e de grupo com a mesma base criptográfica e limita o impacto de cada chave ao contexto da mensagem correspondente.
 
 O pacote enviado ao destinatário inclui apenas material público ou cifrado: a chave pública efémera do remetente, a assinatura, o certificado do remetente, a one-time prekey usada quando existe, a chave da mensagem cifrada e o texto cifrado. O destinatário valida a assinatura, localiza a sua chave privada correspondente à one-time prekey usada, deriva o mesmo segredo X3DH e só depois recupera a chave que permite decifrar a mensagem.
 
@@ -142,7 +147,7 @@ O sistema garante autenticação mútua na sessão cliente-servidor. O servidor 
 
 Nas mensagens entre utilizadores, o sistema garante confidencialidade end-to-end porque o conteúdo é cifrado antes de chegar ao servidor. O servidor pode encaminhar e armazenar pacotes, mas não possui as chaves privadas necessárias para derivar a chave da mensagem nem para recuperar o texto em claro.
 
-A integridade e autenticidade das mensagens são asseguradas pela combinação entre cifragem autenticada e assinatura do material enviado. O destinatário consegue detetar alterações no texto cifrado, na chave efémera ou na one-time prekey indicada. Se a assinatura não corresponder à identidade do remetente, a mensagem é rejeitada.
+A integridade e autenticidade das mensagens são asseguradas pela combinação entre cifragem autenticada e assinaturas digitais ECDSA. O destinatário consegue detetar alterações no texto cifrado, na chave efémera ou na one-time prekey indicada através da falha na verificação da assinatura ou do tag de autenticação AEAD. Se a assinatura não corresponder à identidade do remetente ou se os dados tiverem sido adulterados, a mensagem é rejeitada.
 
 O uso de chaves efémeras no STS dá forward secrecy às sessões cliente-servidor. No caso das mensagens entre utilizadores, o X3DH com one-time prekeys melhora a forward secrecy das mensagens offline, porque cada OPK deve ser consumida uma única vez. Quando não existe OPK disponível, o sistema ainda consegue entregar mensagens através da signed prekey, mas com uma garantia mais fraca, porque passa a existir maior reutilização de material criptográfico.
 
@@ -187,6 +192,6 @@ Quando um destinatário está offline, a mensagem fica pendente no servidor e é
 
 ## Conclusão
 
-O projeto implementa um serviço de mensagens E2EE com separação clara entre transporte seguro, identidade criptográfica e cifragem de ponta a ponta. O servidor mantém um papel central na coordenação do sistema, mas o conteúdo das mensagens privadas e de grupo é protegido antes de chegar ao servidor.
+O projeto implementa um serviço de mensagens E2EE com separação clara entre transporte seguro, identidade criptográfica e cifragem de ponta a ponta. O servidor assume o papel de intermediário do sistema, mas o conteúdo das mensagens privadas e de grupo é protegido antes de chegar ao servidor.
 
 A combinação de STS, certificados, X3DH, one-time prekeys e cifragem autenticada permite suportar comunicação assíncrona, mensagens offline, contactos persistidos e grupos sem entregar ao servidor a capacidade de ler as conversas. As principais limitações atuais estão na ausência de ratcheting contínuo, na necessidade de reforçar a rotação de chaves e na possibilidade de tornar a fila offline mais durável e controlada.
