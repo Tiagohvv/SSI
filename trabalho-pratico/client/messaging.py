@@ -9,7 +9,6 @@ import os
 from cryptography import x509
 from cryptography.x509.oid import NameOID
 
-
 from utils.packets import EncryptedMessagePacket, GroupMessageHeader, GroupMessagePacket
 from client.logger import debug_print
 

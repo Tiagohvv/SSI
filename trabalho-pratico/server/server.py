@@ -8,7 +8,7 @@ import threading
 from cryptography import x509
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from utils.packets import (
@@ -33,7 +33,6 @@ from utils.packets import (
     ContactsListPacket,
     MAX_OPKS,
     deserialize_packet,
-    _decode_bytes,
     recv_framed_data,
 )
 
@@ -54,7 +53,6 @@ class Server:
         
         self.private_key = None
         self.certificate_bytes = None
-        self.ca_key = None
         self.ca_cert = None
         
         self.load_certificates()
@@ -68,15 +66,11 @@ class Server:
                 )
             with open("server/server.crt", "rb") as f:
                 self.certificate_bytes = f.read()
-            with open("server/root_ca.key", "rb") as f:
-                self.ca_key = serialization.load_pem_private_key(
-                    f.read(), password=None
-                )
             with open("server/root_ca.crt", "rb") as f:
                 self.ca_cert = x509.load_pem_x509_certificate(f.read())
             print("[+] Certificates loaded.")
         except FileNotFoundError:
-            print("[-] Critical: Certificates not found! Run setup_pki.py first.")
+            print("[-] Critical: Certificates not found! Run python -m pki.pki first.")
             sys.exit(1)
 
     def start(self):
@@ -128,7 +122,7 @@ class Server:
     def perform_handshake(self, client_instance) -> bool:
         """STS Handshake to establish a Fernet session."""
         try:
-            # 1. Receber Msg 1: Diffie-Hellman do Cliente
+            # Receber Msg 1: Diffie-Hellman do Cliente
             data = recv_framed_data(client_instance.client_socket)
             if not data:
                 return False
@@ -140,14 +134,14 @@ class Server:
 
             client_dh_pub_bytes = hello_packet.client_dh_pub_bytes
 
-            # 2. Servidor gera a sua chave efémera Diffie Hellman
+            # Servidor gera a sua chave efémera Diffie Hellman
             server_dh_private = ec.generate_private_key(ec.SECP256R1())
             server_dh_pub_bytes = server_dh_private.public_key().public_bytes(
                 encoding=serialization.Encoding.PEM,
                 format=serialization.PublicFormat.SubjectPublicKeyInfo,
             )
 
-            # 3. Calcular a chave partilhada (HKDF)
+            # Calcular a chave partilhada (HKDF)
             client_dh_pub = serialization.load_pem_public_key(client_dh_pub_bytes)
 
             # Ensure the client's DH public key is an EC key before using it for ECDH
@@ -161,10 +155,10 @@ class Server:
                 algorithm=hashes.SHA256(), length=32, salt=None, info=b"sts_handshake"
             ).derive(shared_secret)
 
-            # 4. Assinar (DH_Servidor + DH_Cliente) com a chave RSA do Servidor
+            # Assinar (DH_Servidor + DH_Cliente) com a chave RSA do Servidor
             data_to_sign = server_dh_pub_bytes + client_dh_pub_bytes
 
-                        # Branch on server private-key type and sign appropriately
+
             priv = self.private_key
             if isinstance(priv, ec.EllipticCurvePrivateKey):
                 signature_server = priv.sign(
@@ -176,17 +170,17 @@ class Server:
                 return False
 
 
-            # 5. Enviar Msg 2: (DH_Servidor, Cert_Servidor, Assinatura) [Em modo CLEAR, sem Fernet ainda]
+            # Enviar Msg 2: (DH_Servidor, Cert_Servidor, Assinatura) [Em modo CLEAR, sem Fernet ainda]
             client_instance.send_packet(
                 STSServerResponsePacket(
                     server_dh_pub_bytes, self.certificate_bytes, signature_server
                 )
             )
 
-            # 6. Ligar encriptação na Camada de Transporte!
+            # Ligar encriptação na Camada de Transporte!
             client_instance.fernet = Fernet(base64.urlsafe_b64encode(derived_key))
 
-            # 7. Receber Msg 3 do Cliente (AGORA JÁ ESTARÁ ENCRIPTADA)
+            # Receber Msg 3 do Cliente
             try:
                 enc_data = recv_framed_data(client_instance.client_socket)
                 if not enc_data:
@@ -203,7 +197,7 @@ class Server:
                 print("[-] Handshake falhou: Pacote esperado era STSClientVerifyPacket.")
                 return False
 
-            # 8. Validar Assinatura do Cliente (O cliente assinou DH_Cliente + DH_Servidor)
+            # Validar Assinatura do Cliente (O cliente assinou DH_Cliente + DH_Servidor)
             client_cert = x509.load_pem_x509_certificate(verify_packet.cert_bytes)
 
             # (Opcional: Fazer verify chain of trust com self.ca_cert aqui)
@@ -264,7 +258,6 @@ class Server:
                 print(f"[*] Registando novo utilizador: {packet.username}")
                 self.database.register_user(packet.username, packet.password)
             else:
-                # Verificar se a password coincide com o hash na DB
                 if not self.database.authenticate_user(packet.username, packet.password):
                     print(f"[-] Password incorreta para {packet.username}")
                     client_instance.client_socket.close()
@@ -318,7 +311,6 @@ class Server:
                 if m == client_instance.username: continue # Não enviar para o próprio
                 if m in packet.headers:
                     h_data = packet.headers[m]
-                    # Construir o EncryptedMessagePacket
                     
                     try:
                         # Usar GroupMessageHeader como fonte única de verdade da deserialização
@@ -340,7 +332,6 @@ class Server:
                         if target:
                             target.send_packet(delivery)
                         else:
-                            # Guardar mensagem de grupo para entrega offline
                             if m not in self.offline_messages:
                                 self.offline_messages[m] = []
                             self.offline_messages[m].append(delivery)
@@ -348,7 +339,6 @@ class Server:
                         print(f"[-] Erro ao processar cabeçalho de grupo para {m}: {e}")
 
         elif isinstance(packet, EncryptedMessagePacket):
-            # Route opaque encrypted packet to recipient; store offline if not connected
             mode = "4 chaves (X3DH Full + OPK)" if packet.used_opk_bytes else "3 chaves (X3DH Lite - No OPK)"
             print(f"[*] Encrypted message to {packet.recipient} [Mode: {mode}]")
 
@@ -360,7 +350,6 @@ class Server:
 
         elif isinstance(packet, UploadPrekeysPacket):
             if client_instance.username:
-                # Extrair a Chave Pública do Certificado do Cliente para usar como Identity Key (IK)
                 try:
                     client_cert = x509.load_pem_x509_certificate(client_instance.cert_bytes)
                     ik_pub_key = client_cert.public_key()
@@ -446,12 +435,10 @@ class Server:
                 ]
             )
 
-            print(f"Is rsa CSR: {isinstance(csr.public_key(), rsa.RSAPublicKey)}")
-
             cert_builder = (
                 x509.CertificateBuilder()
                 .subject_name(subject)
-                .issuer_name(self.ca_cert.subject)
+                .issuer_name(x509.load_pem_x509_certificate(self.certificate_bytes).subject)
                 .public_key(csr.public_key())
                 .serial_number(x509.random_serial_number())
                 .not_valid_before(datetime.datetime.now(datetime.timezone.utc))
@@ -460,16 +447,15 @@ class Server:
                 )
             )
 
-            # Sign with CA key, choosing parameters based on CA key type
-            ca_priv = self.ca_key
-            if isinstance(
-                ca_priv, ec.EllipticCurvePrivateKey
-            ):
-                cert = cert_builder.sign(ca_priv, hashes.SHA256())
+            # Sign client certificates with the server key. The root CA key stays only in the PKI setup.
+            if isinstance(self.private_key, ec.EllipticCurvePrivateKey):
+                cert = cert_builder.sign(self.private_key, hashes.SHA256())
             else:
-                raise ValueError("CA private key has unsupported type for signing certificates.")
+                raise ValueError("Server private key has unsupported type for signing certificates.")
 
             cert_pem = cert.public_bytes(serialization.Encoding.PEM)
+            client_instance.cert_bytes = cert_pem
+            client_instance.public_key = cert.public_key()
             client_instance.send_packet(CertificateResponsePacket(cert_pem))
             
             # Guardar o certificado na BD para permitir consultas offline

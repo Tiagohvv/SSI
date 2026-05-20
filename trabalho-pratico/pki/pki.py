@@ -81,7 +81,6 @@ def main():
             + datetime.timedelta(days=3650)
         )
         .add_extension(
-            # IMPORTANT: BasicConstraints(ca=True) marks this as a CA
             x509.BasicConstraints(ca=True, path_length=None),
             critical=True,
         )

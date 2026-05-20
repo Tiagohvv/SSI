@@ -51,13 +51,13 @@ A comunicação foi desenhada para separar três planos diferentes:
 
 ### Comunicação servidor-cliente
 
-A comunicação utiliza sockets TCP, sobre os quais foi implementado um método de delimitação de mensagens ao nível da aplicação. Este método consiste no envio do comprimento de cada pacote antes do conteúdo, permitindo a reconstrução precisa dos dados no recetor.
+A comunicação utiliza sockets TCP, sobre os quais foi implementado um protocolo ao nível da aplicação. Este protocolo consiste no envio do comprimento de cada pacote antes do conteúdo, permitindo a reconstrução precisa dos dados no recetor.
 
 A segurança da aplicação foi desenhada para ser independente do canal de transporte. Assim a confidencialidade e a autenticação são tratadas ao nível da aplicação. Após o estabelecimento da ligação, cliente e servidor negociam uma chave de sessão que passa a cifrar toda a comunicação. Isto impede que um atacante consiga intercetar comandos ou mensagens encaminhadas pelo servidor.
 
 Cada cliente ligado é representado por uma instância própria no servidor, onde são guardados dados como o nome de utilizador, o socket correspondente, a chave de sessão e o certificado apresentado pelo cliente. Assim, o servidor consegue distinguir utilizadores, encaminhar pacotes para o destinatário correto e guardar mensagens quando o destinatário não se encontra online.
 
-Mesmo existindo uma ligação segura entre cada cliente e o servidor, o sistema foi desenhado para que as mensagens entre utilizadores possam continuar cifradas de ponta a ponta. Ou seja, o servidor encaminha os pacotes, mas não necessita de conhecer o conteúdo da mensagem final. Esta separação é essencial: o transporte isola a ligação ao servidor e a cifragem end-to-end protege o conteúdo entre utilizadores.
+Mesmo existindo uma ligação segura entre cada cliente e o servidor, o sistema foi desenhado para que as mensagens entre utilizadores possam continuar cifradas de ponta a ponta. Ou seja, o servidor encaminha os pacotes, mas não necessita de conhecer o conteúdo da mensagem final. Esta separação é essencial: o transporte isola a ligação ao servidor e a cifragem ponta a ponta protege o conteúdo entre utilizadores.
 
 <!-- Revisto até aqui (está bom para trás) -->
 
@@ -67,7 +67,7 @@ O protocolo Station-To-Station (STS) é um protocolo de acordo de chaves autenti
 
 No projeto, o cliente começa por gerar uma chave efémera de curva elíptica e envia a sua chave pública ao servidor. O servidor gera também uma chave efémera, calcula o segredo partilhado com a chave pública recebida e assina a concatenação das chaves públicas Diffie-Hellman. De seguida, envia ao cliente a sua chave pública efémera, o seu certificado e a assinatura. O cliente verifica a assinatura usando a chave pública presente no certificado do servidor. Se a verificação for bem-sucedida, o cliente sabe que a chave Diffie-Hellman recebida pertence efetivamente ao servidor esperado.
 
-Depois disso, ambos os lados derivam uma chave simétrica a partir do segredo partilhado usando HKDF com SHA-256. Esta derivação transforma o segredo bruto produzido pelo ECDH numa chave adequada para cifragem simétrica através de Fernet. Esta tecnologia utiliza AES-CBC com HMAC-SHA256, garantindo que qualquer modificação nos pacotes durante o transporte seja imediatamente detetada através da verificação da assinatura HMAC.
+Depois disso, ambos os lados derivam uma chave simétrica a partir do segredo partilhado usando HKDF com SHA-256. Esta derivação transforma o segredo bruto produzido pelo ECDH numa chave adequada para cifragem simétrica através de Fernet. Esta tecnologia utiliza AES-CBC com HMAC-SHA256, garantindo que qualquer modificação nos pacotes durante o transporte seja imediatamente detetada através da verificação do HMAC.
 
 Na última fase do protocolo, o cliente envia ao servidor o seu certificado e uma assinatura sobre as chaves Diffie-Hellman usadas na negociação. Esta mensagem já é enviada dentro do canal cifrado. O servidor verifica a assinatura com a chave pública do certificado do cliente, confirmando que o cliente possui a chave privada correspondente. Desta forma, o protocolo fornece autenticação mútua e cria uma chave de sessão que não é enviada pela rede.
 
@@ -95,7 +95,7 @@ Na prática, a CA funciona como a base de confiança do sistema. Sem uma autorid
 
 ### Distribuição de prekeys e X3DH
 
-Para permitir comunicação end-to-end mesmo quando o destinatário está offline, o projeto adota uma lógica baseada em X3DH. Cada cliente mantém uma identity key associada à sua identidade, uma signed prekey de médio prazo e um conjunto de one-time prekeys. A signed prekey é assinada pela identity key, para que outros utilizadores possam confirmar que aquele material foi efetivamente publicado pelo dono da identidade.
+Para permitir comunicação cifrada mesmo quando o destinatário está offline, o projeto adota uma lógica baseada em X3DH. Cada cliente mantém uma identity key associada à sua identidade, uma signed prekey de médio prazo e um conjunto de one-time prekeys. A signed prekey é assinada pela identity key, para que outros utilizadores possam confirmar que aquele material foi efetivamente publicado pelo dono da identidade.
 
 Quando um utilizador inicia sessão, disponibiliza ao servidor a sua signed prekey e, quando necessário, novas one-time prekeys. O servidor passa a funcionar como diretório de material público: guarda as chaves necessárias para que outros clientes possam iniciar uma conversa, mas não recebe as chaves privadas correspondentes. As one-time prekeys são consumidas individualmente quando são entregues a um remetente, reduzindo a reutilização do mesmo material criptográfico em várias mensagens.
 

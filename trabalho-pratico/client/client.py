@@ -9,6 +9,7 @@ from cryptography import x509
 from cryptography.x509.oid import NameOID
 from cryptography.hazmat.primitives import serialization, hashes
 from cryptography.hazmat.primitives.asymmetric import padding, ec, rsa
+from cryptography.hazmat.primitives.asymmetric.padding import PKCS1v15
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.fernet import Fernet
 from client.logger import debug_print, set_logs, get_logs
@@ -46,7 +47,7 @@ class Client(ClientUIMixin, ClientMessagingMixin):
         port: int = 5000,
         key_path: str | None = None,
         cert_path: str | None = None,
-        root_ca_path: str | None = None,
+        root_ca_path: str | None = "client/root_ca.crt",
         username: str | None = None,
         auto_request_cert: bool = False,
     ):
@@ -62,16 +63,17 @@ class Client(ClientUIMixin, ClientMessagingMixin):
         self.prekey_bundles: dict[str, dict] = {} # user -> bundle dict
         self.cert_events: dict[str, threading.Event] = {}
         self.bundle_events: dict[str, threading.Event] = {}
-        
+
         self.x3dh = X3DHManager()
         self.spk_priv = None
         self.opks_priv: dict[bytes, any] = {} # public_bytes -> private_key
-        
+
         self.client_priv_key = None
         self.client_cert_bytes = None
         self.root_ca = None
+        self.server_cert = None
         self.contacts_path = None
-        
+
         # Determine per-user storage paths
         user_dir = storage.get_user_dir(self.username)
         if key_path is None:
@@ -125,12 +127,53 @@ class Client(ClientUIMixin, ClientMessagingMixin):
             cert_pem = cert.public_bytes(serialization.Encoding.PEM)
             storage.save_certificate(self.cert_path, cert_pem)
             self.client_cert_bytes = cert_pem
-        
+
         # Load X3DH Prekeys
         self.load_prekeys()
 
         # Load CA Root
         self.root_ca = storage.load_root_ca(self.root_ca_path)
+
+    def _validate_certificate(self, cert_bytes: bytes, issuer_cert: x509.Certificate, expected_common_name: str | None = None) -> x509.Certificate:
+        cert = x509.load_pem_x509_certificate(cert_bytes)
+        if cert.issuer != issuer_cert.subject:
+            raise ValueError("Certificate was not issued by the expected issuer.")
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        if now < cert.not_valid_before_utc or now > cert.not_valid_after_utc:
+            raise ValueError("Certificate is outside its validity period.")
+
+        issuer_pub = issuer_cert.public_key()
+        if isinstance(issuer_pub, ec.EllipticCurvePublicKey):
+            issuer_pub.verify(cert.signature, cert.tbs_certificate_bytes, ec.ECDSA(cert.signature_hash_algorithm))
+        elif isinstance(issuer_pub, rsa.RSAPublicKey):
+            issuer_pub.verify(cert.signature, cert.tbs_certificate_bytes, PKCS1v15(), cert.signature_hash_algorithm)
+        else:
+            raise ValueError("Issuer has an unsupported public key type.")
+
+        if expected_common_name is not None:
+            common_names = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+            if not common_names or common_names[0].value != expected_common_name:
+                raise ValueError("Certificate common name does not match the expected identity.")
+
+        return cert
+
+    def _validate_server_certificate(self, cert_bytes: bytes) -> x509.Certificate:
+        if self.root_ca is None:
+            raise ValueError(f"Root CA certificate not loaded from '{self.root_ca_path}'.")
+        return self._validate_certificate(cert_bytes, self.root_ca)
+
+    def _validate_client_certificate(self, cert_bytes: bytes, expected_common_name: str | None = None) -> x509.Certificate:
+        if self.server_cert is None:
+            raise ValueError("Server certificate was not validated yet.")
+        return self._validate_certificate(cert_bytes, self.server_cert, expected_common_name)
+
+    def _certificate_matches_private_key(self, cert: x509.Certificate) -> bool:
+        public_key_bytes = lambda key: key.public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        return public_key_bytes(cert.public_key()) == public_key_bytes(self.client_priv_key.public_key())
 
     def save_contacts(self):
         storage.save_contacts(self.contacts_path, self.contacts)
@@ -186,12 +229,18 @@ class Client(ClientUIMixin, ClientMessagingMixin):
 
             server_dh_pub_bytes = response_packet.server_dh_pub_bytes
 
-            # Validar Assinatura do Servidor e Gerar Chave
-            server_cert = x509.load_pem_x509_certificate(response_packet.cert_bytes)
+            server_cert = self._validate_server_certificate(response_packet.cert_bytes)
+            self.server_cert = server_cert
 
             data_to_verify = server_dh_pub_bytes + client_dh_pub_bytes
             server_pub = server_cert.public_key()
-            if isinstance(server_pub, rsa.RSAPublicKey):
+            if isinstance(server_pub, ec.EllipticCurvePublicKey):
+                server_pub.verify(
+                    response_packet.signature,
+                    data_to_verify,
+                    ec.ECDSA(hashes.SHA256())
+                )
+            elif isinstance(server_pub, rsa.RSAPublicKey):
                 server_pub.verify(
                     response_packet.signature,
                     data_to_verify,
@@ -201,8 +250,10 @@ class Client(ClientUIMixin, ClientMessagingMixin):
                     ),
                     hashes.SHA256(),
                 )
-                debug_print("[+] Server Signature Verified.")
- 
+            else:
+                raise ValueError("Server certificate uses an unsupported public key type.")
+            debug_print("[+] Server Certificate and Signature Verified.")
+
             # Se a assinatura for válida, calcular a mesma chave
             server_dh_pub = serialization.load_pem_public_key(server_dh_pub_bytes)
             # Ensure the loaded public key is an EC key before using it in ECDH
@@ -261,7 +312,6 @@ class Client(ClientUIMixin, ClientMessagingMixin):
 
             except Exception as e:
                 print(f"\n[-] Erro ao processar pacote: {e}")
-                # Não fechar - pode ser um pacote corrompido ou erro pontual
 
     def send_packet(self, packet):
         serialized = serialize_packet(packet)
@@ -275,6 +325,12 @@ class Client(ClientUIMixin, ClientMessagingMixin):
         if isinstance(packet, CertificateResponsePacket):
             debug_print(f"\n[+] Received Signed Certificate!")
             try:
+                cert = self._validate_client_certificate(
+                    packet.certificate_bytes,
+                    expected_common_name=self.username if self.username else None,
+                )
+                if not self._certificate_matches_private_key(cert):
+                    raise ValueError("Signed certificate does not match the local private key.")
                 storage.save_certificate(self.cert_path, packet.certificate_bytes)
                 self.client_cert_bytes = packet.certificate_bytes
                 debug_print(f"[+] Saved to '{self.cert_path}'")
@@ -282,12 +338,19 @@ class Client(ClientUIMixin, ClientMessagingMixin):
                 print(f"[-] Failed to save certificate: {e}")
 
         elif isinstance(packet, PeerCertificatePacket):
-            # Peer certificate response for a fetch request
             if packet.certificate_bytes:
-                self.peer_certs[packet.username] = packet.certificate_bytes
-                if packet.username in self.cert_events:
-                    self.cert_events[packet.username].set()
-                debug_print(f"[+] Cached certificate for {packet.username}")
+                try:
+                    self._validate_client_certificate(
+                        packet.certificate_bytes,
+                        expected_common_name=packet.username,
+                    )
+                    self.peer_certs[packet.username] = packet.certificate_bytes
+                    debug_print(f"[+] Cached validated certificate for {packet.username}")
+                except Exception as e:
+                    debug_print(f"[-] Rejected certificate for {packet.username}: {e}")
+                finally:
+                    if packet.username in self.cert_events:
+                        self.cert_events[packet.username].set()
             else:
                 # empty response = not found
                 if packet.username in self.cert_events:
@@ -305,7 +368,7 @@ class Client(ClientUIMixin, ClientMessagingMixin):
                 debug_print(f"[+] Received Prekey Bundle for {packet.username}")
             else:
                 debug_print(f"[-] No Prekey Bundle found for {packet.username}")
-            
+
             if packet.username in self.bundle_events:
                 self.bundle_events[packet.username].set()
 
@@ -323,7 +386,7 @@ class Client(ClientUIMixin, ClientMessagingMixin):
                     "history": []
                 }
                 debug_print(f"[+] Novo grupo detetado: {packet.group_name}")
-                
+
                 # Injetar mensagem de boas-vindas
                 self.contacts[packet.group_name]["history"].append({
                     "sender": "SISTEMA",
@@ -388,11 +451,11 @@ class Client(ClientUIMixin, ClientMessagingMixin):
         """Helper interno para assinar e enviar o bundle de prekeys para o servidor."""
         if not self.spk_priv:
             return
-        
+
         spk_pub_bytes = self.x3dh.serialize_public_key(self.spk_priv.public_key())
         # Assinar a SPK com a Identity Key
         signature = self.client_priv_key.sign(spk_pub_bytes, ec.ECDSA(hashes.SHA256()))
-        
+
         self.send_packet(UploadPrekeysPacket(spk_pub_bytes, signature, opks_list))
 
     def generate_opks(self, count: int) -> list[bytes]:
@@ -406,7 +469,7 @@ class Client(ClientUIMixin, ClientMessagingMixin):
             )
             self.opks_priv[pub_bytes] = new_opk
             new_pubs.append(pub_bytes)
-        
+
         self.save_opks()
         return new_pubs
 
