@@ -111,7 +111,7 @@ A comunicação offline permite que uma mensagem seja enviada mesmo quando o des
 
 Este mecanismo é particularmente relevante num sistema de mensagens, porque os utilizadores não estão necessariamente online ao mesmo tempo. Sem suporte offline, a entrega dependeria da presença simultânea de remetente e destinatário. Com uma fila de mensagens, o servidor consegue desacoplar o momento de envio do momento de receção.
 
-Do ponto de vista de segurança, é importante que o servidor apenas armazene pacotes cifrados. No projeto, as mensagens offline são guardadas como pacotes de mensagem cifrada, incluindo o texto cifrado, a chave pública efémera usada no X3DH, a assinatura do remetente, o certificado do remetente, a one-time prekey usada quando existe e a chave da mensagem protegida. Isto significa que o servidor consegue guardar e entregar a mensagem, mas não consegue ler o seu conteúdo em claro.
+Do ponto de vista de segurança, é importante que o servidor apenas armazene pacotes cifrados. No projeto, as mensagens offline são guardadas como pacotes de mensagem cifrada, incluindo o texto cifrado, a chave pública efémera usada no X3DH, a assinatura do remetente, o certificado do remetente, a one-time prekey usada quando existe e a chave da mensagem protegida. Isto significa que o servidor consegue guardar e entregar a mensagem, mas não consegue ler o seu conteúdo.
 
 Quando o destinatário recebe a mensagem, verifica a assinatura do remetente, deriva a chave de transporte através da chave resultante do X3DH e só depois recupera a chave simétrica que decifra o conteúdo. Assim, a segurança end-to-end mantém-se mesmo quando a mensagem passa algum tempo armazenada no servidor. O servidor conhece metadados necessários à entrega, como o destinatário e o momento aproximado em que a mensagem foi guardada, mas não necessita de conhecer o texto da mensagem.
 
@@ -119,7 +119,7 @@ O servidor também monitoriza o stock de one-time prekeys. Quando um utilizador 
 
 ### Contactos e comunicação em grupo
 
-A aplicação mantém uma lista de contactos por utilizador. Quando um contacto é adicionado, o cliente confirma primeiro se existe uma identidade correspondente através do servidor. Os contactos são persistidos localmente no cliente e sincronizados com o servidor, permitindo que a lista seja recuperada em sessões futuras. Esta sincronização não inclui o conteúdo das conversas; serve apenas para reconstruir a lista de destinatários conhecidos.
+A aplicação mantém uma lista de contactos por utilizador. Quando um contacto é adicionado, o cliente confirma primeiro se existe uma identidade correspondente através do servidor. Os contactos são persistidos localmente no cliente e sincronizados com o servidor, permitindo que a lista seja recuperada em sessões futuras. Esta sincronização não inclui o conteúdo das conversas, serve apenas para reconstruir a lista de destinatários conhecidos.
 
 As conversas privadas são organizadas em históricos locais. Cada mensagem recebida é associada ao remetente e marcada como lida ou não lida conforme a conversa esteja aberta no momento da receção. Esta informação melhora a experiência de utilização, mas não altera o modelo de segurança: o conteúdo das mensagens continua a ser protegido de ponta a ponta e apenas é guardado em claro no ambiente local do utilizador que o decifrou.
 
@@ -131,7 +131,7 @@ O servidor não precisa de conhecer a chave do grupo nem o conteúdo da mensagem
 
 ## Requisitos de Segurança
 
-A segurança é o pilar central deste projeto. O desenho assume que o servidor é necessário para autenticação, descoberta de utilizadores, distribuição de prekeys, contactos, grupos e encaminhamento de mensagens, mas não deve ser necessário confiar nele para a confidencialidade do conteúdo das conversas.
+A segurança é o pilar central deste projeto. O desenho assume que o servidor é necessário para autenticação, descoberta de utilizadores, distribuição de prekeys, contactos, grupos e encaminhamento de mensagens, mas não se deve confiar nele para a confidencialidade do conteúdo das conversas.
 
 Assume-se que o servidor é honesto mas curioso: executa as operações funcionais esperadas, mas pode tentar observar os dados que passam por si ou que ficam temporariamente armazenados. Por esse motivo, as mensagens privadas e de grupo são cifradas antes de serem entregues ao servidor e só podem ser decifradas pelo destinatário final.
 
@@ -143,11 +143,11 @@ A autenticação de utilizadores combina palavra-passe, certificado e posse da c
 
 O sistema garante confidencialidade de transporte entre cada cliente e o servidor depois do STS. Isto protege credenciais de login, pedidos de certificados, pedidos de prekeys, criação de grupos, contactos e pacotes encaminhados contra leitura direta por terceiros na rede.
 
-O sistema garante autenticação mútua na sessão cliente-servidor. O servidor apresenta um certificado e assina o material Diffie-Hellman da sessão; o cliente também assina o material da negociação e apresenta o seu certificado. Assim, a chave de sessão fica associada às identidades envolvidas e não apenas a uma troca anónima de chaves.
+O sistema garante autenticação mútua na sessão cliente-servidor. O servidor apresenta um certificado e assina o material Diffie-Hellman da sessão, o cliente também assina o material da negociação e apresenta o seu certificado. Assim, a chave de sessão fica associada às identidades envolvidas e não apenas a uma troca anónima de chaves.
 
-Nas mensagens entre utilizadores, o sistema garante confidencialidade end-to-end porque o conteúdo é cifrado antes de chegar ao servidor. O servidor pode encaminhar e armazenar pacotes, mas não possui as chaves privadas necessárias para derivar a chave da mensagem nem para recuperar o texto em claro.
+Nas mensagens entre utilizadores, o sistema garante confidencialidade end-to-end porque o conteúdo é cifrado antes de chegar ao servidor. O servidor pode encaminhar e armazenar pacotes, mas não possui as chaves privadas necessárias para derivar a chave da mensagem nem para recuperar o texto original.
 
-A integridade e autenticidade das mensagens são asseguradas pela combinação entre cifragem autenticada e assinaturas digitais ECDSA. O destinatário consegue detetar alterações no texto cifrado, na chave efémera ou na one-time prekey indicada através da falha na verificação da assinatura ou do tag de autenticação AEAD. Se a assinatura não corresponder à identidade do remetente ou se os dados tiverem sido adulterados, a mensagem é rejeitada.
+A integridade e autenticidade das mensagens são asseguradas pela combinação entre cifragem autenticada e assinaturas digitais ECDSA. O destinatário consegue detetar alterações no texto cifrado, na chave efémera ou na one-time prekey indicada através da falha na verificação da assinatura ou do tag de autenticação AEAD. Se a assinatura não corresponder à identidade do remetente ou se os dados tiverem sido alterados, a mensagem é rejeitada.
 
 O uso de chaves efémeras no STS dá forward secrecy às sessões cliente-servidor. No caso das mensagens entre utilizadores, o X3DH com one-time prekeys melhora a forward secrecy das mensagens offline, porque cada OPK deve ser consumida uma única vez. Quando não existe OPK disponível, o sistema ainda consegue entregar mensagens através da signed prekey, mas com uma garantia mais fraca, porque passa a existir maior reutilização de material criptográfico.
 
@@ -167,7 +167,7 @@ Por fim, a fila de mensagens offline poderia ser persistida de forma durável e 
 
 ## Guia de utilização
 
-Antes de iniciar o sistema, deve ser gerada a PKI local. Este passo cria a autoridade certificadora raiz e o certificado do servidor, que são necessários para autenticar as sessões seguras.
+Antes de iniciar o sistema, deve ser gerada a PKI local. Este passo cria a autoridade certificadora e o certificado do servidor, que são necessários para autenticar as sessões seguras.
 
 ```bash
 python -m server.pki
@@ -192,6 +192,6 @@ Quando um destinatário está offline, a mensagem fica pendente no servidor e é
 
 ## Conclusão
 
-O projeto implementa um serviço de mensagens E2EE com separação clara entre transporte seguro, identidade criptográfica e cifragem de ponta a ponta. O servidor assume o papel de intermediário do sistema, mas o conteúdo das mensagens privadas e de grupo é protegido antes de chegar ao servidor.
+O projeto implementa um serviço de mensagens E2EE com separação clara entre transporte seguro, identidade criptográfica e cifragem de ponta a ponta. O servidor assume o papel de intermediário do sistema e o conteúdo das mensagens privadas e de grupo é protegido antes de chegar a este.
 
-A combinação de STS, certificados, X3DH, one-time prekeys e cifragem autenticada permite suportar comunicação assíncrona, mensagens offline, contactos persistidos e grupos sem entregar ao servidor a capacidade de ler as conversas. As principais limitações atuais estão na ausência de ratcheting contínuo, na necessidade de reforçar a rotação de chaves e na possibilidade de tornar a fila offline mais durável e controlada.
+A combinação de STS, certificados, X3DH, one-time prekeys e cifragem autenticada permite suportar comunicação assíncrona, mensagens offline, contactos persistidos e grupos sem entregar ao servidor a capacidade de ler as conversas. 
