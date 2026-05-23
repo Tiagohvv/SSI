@@ -4,3 +4,4 @@ client/instance_*
 *.key
 contacts.json
 opks.json
+mermaid.md

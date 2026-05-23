@@ -59,7 +59,9 @@ Cada cliente ligado é representado por uma instância própria no servidor, ond
 
 Mesmo existindo uma ligação segura entre cada cliente e o servidor, o sistema foi desenhado para que as mensagens entre utilizadores possam continuar cifradas de ponta a ponta. Ou seja, o servidor encaminha os pacotes, mas não necessita de conhecer o conteúdo da mensagem final. Esta separação é essencial: o transporte isola a ligação ao servidor e a cifragem ponta a ponta protege o conteúdo entre utilizadores.
 
-<!-- Revisto até aqui (está bom para trás) -->
+Abaixo apresenta-se o fluxo de processamento de pacotes durante a **utilização** do túnel seguro estabelecido para o envio de mensagens e comandos:
+
+![ServerClient](images/ServerClient.png)
 
 ### Protocolo Station-To-Station
 
@@ -72,6 +74,10 @@ Depois disso, ambos os lados derivam uma chave simétrica a partir do segredo pa
 Na última fase do protocolo, o cliente envia ao servidor o seu certificado e uma assinatura sobre as chaves Diffie-Hellman usadas na negociação. Esta mensagem já é enviada dentro do canal cifrado. O servidor verifica a assinatura com a chave pública do certificado do cliente, confirmando que o cliente possui a chave privada correspondente. Desta forma, o protocolo fornece autenticação mútua e cria uma chave de sessão que não é enviada pela rede.
 
 A utilização de chaves efémeras também contribui para a propriedade de perfect forward secrecy. Como a chave de sessão é efemera, a exposição futura de uma chave privada de longo prazo não permite, por si só, reconstruir automaticamente chaves de sessão antigas.
+
+O processo de estabelecimento da ligação física, negociação de chaves para criação do túnel seguro (STS) e a posterior autenticação do utilizador (Login) está representado no seguinte diagrama de sequência:
+
+![STS](images/STS.png)
 
 ### Estrutura do processo de serialização/desserialização
 
@@ -93,6 +99,10 @@ Os certificados dos clientes são também usados na comunicação end-to-end. A 
 
 Na prática, a CA funciona como a base de confiança do sistema. Sem uma autoridade certificadora, um atacante poderia substituir chaves públicas e fazer-se passar por outro utilizador. Com certificados assinados, a aplicação passa a ter um mecanismo para detetar substituições indevidas de identidade, desde que a chave da CA permaneça protegida.
 
+O fluxo de ciclo de vida, submissão de CSR e verificação de certificados na infraestrutura está representado no seguinte diagrama de sequência:
+
+![Certificates](images/Certeficates.png)
+
 ### Distribuição de prekeys e X3DH
 
 Para permitir comunicação cifrada mesmo quando o destinatário está offline, o projeto adota uma lógica baseada em X3DH. Cada cliente mantém uma identity key associada à sua identidade, uma signed prekey de médio prazo e um conjunto de one-time prekeys. A signed prekey é assinada pela identity key, para que outros utilizadores possam confirmar que aquele material foi efetivamente publicado pelo dono da identidade.
@@ -104,6 +114,10 @@ Ao enviar uma mensagem, o remetente pede ao servidor o bundle de prekeys do dest
 A chave derivada deste processo não é usada diretamente como texto da mensagem. A mensagem é cifrada com uma chave simétrica própria usando AES-GCM, um modo de cifragem autenticada (AEAD) que protege tanto a confidencialidade como a integridade do conteúdo. A chave dessa mensagem é depois protegida com a chave derivada pelo X3DH. Isto separa a cifragem do conteúdo da negociação de segredo, permite transportar mensagens privadas e de grupo com a mesma base criptográfica e limita o impacto de cada chave ao contexto da mensagem correspondente.
 
 O pacote enviado ao destinatário inclui apenas material público ou cifrado: a chave pública efémera do remetente, a assinatura, o certificado do remetente, a one-time prekey usada quando existe, a chave da mensagem cifrada e o texto cifrado. O destinatário valida a assinatura, localiza a sua chave privada correspondente à one-time prekey usada, deriva o mesmo segredo X3DH e só depois recupera a chave que permite decifrar a mensagem.
+
+O diagrama seguinte ilustra o fluxo completo de obtenção do bundle, validação de assinaturas das prekeys (onde o remetente valida a assinatura da SPK que o destinatário gerou e assinou com a sua chave privada), cálculo do X3DH e decifragem final:
+
+![MessageToClient](images/MessageToClient.png)
 
 ### Comunicação offline
 
@@ -128,6 +142,10 @@ A comunicação em grupo é suportada através da criação de grupos com um ide
 Para enviar uma mensagem de grupo, o remetente gera uma chave simétrica para cifrar uma única vez o conteúdo da mensagem. Depois prepara, para cada membro do grupo, um cabeçalho individual protegido com X3DH. Cada cabeçalho transporta a chave da mensagem cifrada especificamente para esse destinatário. Desta forma, o texto cifrado pode ser comum a todos os membros, mas a capacidade de obter a chave que o decifra é individual e depende do material criptográfico de cada participante.
 
 O servidor não precisa de conhecer a chave do grupo nem o conteúdo da mensagem. A sua função é separar os cabeçalhos por destinatário, encaminhar a cada membro o material que lhe pertence e guardar a entrega para mais tarde se esse membro estiver offline. A segurança do grupo resulta, por isso, da combinação entre uma chave de mensagem comum e um envelope criptográfico individual para cada participante.
+
+A arquitetura de envio e receção de mensagens cifradas em grupo está detalhada no seguinte fluxo de sequência:
+
+![MessageToGroup](images/MessageToGroup.png)
 
 ## Requisitos de Segurança
 
