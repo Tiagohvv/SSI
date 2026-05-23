@@ -12,7 +12,7 @@ from cryptography.x509.oid import NameOID
 from utils.packets import EncryptedMessagePacket, GroupMessageHeader, GroupMessagePacket
 from client.logger import debug_print
 
-class ClientMessagingMixin:
+class ClientMessaging:
     def _prepare_x3dh_header(self, recipient: str, ciphertext: bytes) -> tuple[bytes, bytes, bytes, bytes | None]:
         """
         Executa o handshake X3DH sender e prepara o cabeçalho.
@@ -25,26 +25,26 @@ class ClientMessagingMixin:
         ik_b = self.x3dh.deserialize_public_key(bundle["ik"])
         spk_b = self.x3dh.deserialize_public_key(bundle["spk"])
         opk_b = self.x3dh.deserialize_public_key(bundle["opk"]) if bundle["opk"] else None
-        
+
         # Verificar assinatura do bundle
         ik_b.verify(bundle["sig"], bundle["spk"], ec.ECDSA(hashes.SHA256()))
-        
+
         # Gerar chave efémera EK_A
         ek_a_priv = self.x3dh.generate_key_pair()
         ek_a_pub_bytes = self.x3dh.serialize_public_key(ek_a_priv.public_key())
-        
+
         # Calcular segredo partilhado
         shared_key = self.x3dh.calculate_x3dh_sender(
             self.client_priv_key, ek_a_priv, ik_b, spk_b, opk_b
         )
-        
+
         # Assinar o cabeçalho/mensagem
         data_to_sign = ek_a_pub_bytes + ciphertext
         if bundle["opk"]:
             data_to_sign = ek_a_pub_bytes + bundle["opk"] + ciphertext
-            
+
         signature = self.client_priv_key.sign(data_to_sign, ec.ECDSA(hashes.SHA256()))
-        
+
         return shared_key, ek_a_pub_bytes, signature, bundle["opk"]
 
     def send_encrypted_message(self, recipient: str, message: str):
@@ -55,10 +55,10 @@ class ClientMessagingMixin:
             nonce = os.urandom(12)
             raw_ciphertext = aesgcm.encrypt(nonce, message.encode(), None)
             message_ciphertext = nonce + raw_ciphertext
-            
+
             # Preparar X3DH para transportar a msg_key
             shared_key, ek_a_pub, signature, opk = self._prepare_x3dh_header(recipient, message_ciphertext)
-            
+
             # Derivar a chave de 32 bytes
             derived_key = HKDF(
                 algorithm=hashes.SHA256(),
@@ -73,7 +73,7 @@ class ClientMessagingMixin:
             # Inicializar a instância de transporte
             f_transport = Fernet(fernet_key)
             encrypted_msg_key = f_transport.encrypt(msg_key)
-            
+
             pkt = EncryptedMessagePacket(
                 recipient=recipient,
                 ek_a_bytes=ek_a_pub,
@@ -92,7 +92,7 @@ class ClientMessagingMixin:
         info = self.contacts.get(group_name, {})
         group_id = info.get("group_id")
         members = info.get("members", [])
-        
+
         if group_id is None:
             print("[-] Erro: ID do grupo não encontrado.")
             return
@@ -103,14 +103,14 @@ class ClientMessagingMixin:
         nonce = os.urandom(12)
         raw_ciphertext = aesgcm.encrypt(nonce, message.encode("utf-8"), None)
         ciphertext = nonce + raw_ciphertext
-        
+
         # Preparar cabeçalhos para cada membro
         headers = {}
         for member in members:
             if member == self.username: continue
             try:
                 shared_key, ek_a_pub, signature, opk = self._prepare_x3dh_header(member, ciphertext)
-                
+
                 # Derivar a chave de 32 bytes
                 derived_key = HKDF(
                     algorithm=hashes.SHA256(),
@@ -125,7 +125,7 @@ class ClientMessagingMixin:
                 # Inicializar a instância de transporte
                 f_transport = Fernet(fernet_key)
                 encrypted_msg_key = f_transport.encrypt(msg_key)
-                
+
                 # Usar GroupMessageHeader como fonte única de verdade da serialização
                 header = GroupMessageHeader(
                     ek_a=ek_a_pub,
@@ -137,10 +137,10 @@ class ClientMessagingMixin:
                 headers[member] = header.to_bytes()
             except Exception as e:
                 debug_print(f"[-] Falha ao preparar chave para {member}: {e}")
-        
+
         if headers:
             self.send_packet(GroupMessagePacket(group_id, headers, ciphertext))
-            
+
             timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             info["history"].append({
                 "sender": "EU",
@@ -170,11 +170,11 @@ class ClientMessagingMixin:
             # Perform X3DH Recipient calculation
             ik_b_priv = self.client_priv_key
             # We need to find which SPK was used (we only have one)
-            spk_b_priv = self.spk_priv 
-            
+            spk_b_priv = self.spk_priv
+
             ik_a_pub = sender_pub
             ek_a_pub = self.x3dh.deserialize_public_key(packet.ek_a_bytes)
-            
+
             opk_b_priv = None
             if packet.used_opk_bytes:
                 if packet.used_opk_bytes in self.opks_priv:
@@ -206,21 +206,21 @@ class ClientMessagingMixin:
                     # Inicializar a instância de transporte
                     f_transport = Fernet(fernet_key)
                     msg_key = f_transport.decrypt(packet.group_key_encrypted)
-                    
+
                     aesgcm = AESGCM(msg_key)
                     nonce = packet.ciphertext[:12]
                     raw_ciphertext = packet.ciphertext[12:]
                     message_text = aesgcm.decrypt(nonce, raw_ciphertext, None).decode("utf-8")
-                    
+
                     # Encontrar nome do grupo pelo ID usando os novos metadados
                     group_target_name = None
                     for name, info in self.contacts.items():
                         if info.get("is_group") and info.get("group_id") == packet.group_id:
                             group_target_name = name
                             break
-                    
+
                     if not group_target_name: group_target_name = f"GRUPO_{packet.group_id}"
-                    
+
                     # Guardar no histórico do grupo
                     timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     if group_target_name not in self.contacts:
@@ -231,14 +231,14 @@ class ClientMessagingMixin:
                             "members": [], # Desconhecidos por agora
                             "history": []
                         }
-                    
+
                     self.contacts[group_target_name]["history"].append({
                         "sender": packet.sender_name or sender_name,
                         "content": message_text,
                         "timestamp": timestamp,
                         "read": (group_target_name == self.current_chat)
                     })
-                    
+
                     if group_target_name == self.current_chat:
                         self.redraw_chat(group_target_name)
                     elif self.current_chat is None:
@@ -262,19 +262,19 @@ class ClientMessagingMixin:
                     # Inicializar a instância de transporte
                     f_transport = Fernet(fernet_key)
                     msg_key = f_transport.decrypt(packet.group_key_encrypted)
-                    
+
                     aesgcm = AESGCM(msg_key)
                     nonce = packet.ciphertext[:12]
                     raw_ciphertext = packet.ciphertext[12:]
                     plaintext = aesgcm.decrypt(nonce, raw_ciphertext, None).decode("utf-8")
-                    
+
                     if sender_name not in self.contacts:
                         self.contacts[sender_name] = {
                             "is_group": False,
                             "history": []
                         }
                         self.sync_contact_to_server(sender_name)
-                    
+
                     timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     self.contacts[sender_name]["history"].append({
                         "sender": sender_name,
@@ -282,18 +282,16 @@ class ClientMessagingMixin:
                         "timestamp": timestamp,
                         "read": (sender_name == self.current_chat)
                     })
-                    
+
                     if sender_name == self.current_chat:
                         self.redraw_chat(sender_name)
                     elif self.current_chat is None:
                         self.display_menu()
                 except Exception as e:
                     debug_print(f"[-] Erro ao decifrar mensagem privada: {e}")
-            
+
             self.save_contacts()
 
 
         except Exception as e:
             debug_print(f"\n[-] Failed to process EncryptedMessage: {e}")
-
-

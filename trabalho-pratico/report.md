@@ -1,14 +1,14 @@
 # Relatório de Projeto: Serviço de Mensagens E2EE (End-to-End Encrypted)
 
-**Data:** 15/04/2026 | **Disciplina:** Segurança em Sistemas Informáticos | **Curso:** Licenciatura em Engenharia Informática
+**Data:** 23/05/2026 | **Disciplina:** Segurança em Sistemas Informáticos | **Curso:** Licenciatura em Engenharia Informática
 
 ### Autores
 
 | Número | Nome                                            |
 |--------|-------------------------------------------------|
-| 107317 | Nuno Miguel Paiva Fernandes                     |
-| 106883 | Tiago Filipe Sousa Rodrigues Faria Alves        |
-| 106839 | Pedro Herculano Soares Oliveira do Lago Esteves |
+| a107317 | Nuno Miguel Paiva Fernandes                     |
+| a106883 | Tiago Filipe Sousa Rodrigues Faria Alves        |
+| a106839 | Pedro Herculano Soares Oliveira do Lago Esteves |
 ---
 
 ## Índice
@@ -212,4 +212,4 @@ Quando um destinatário está offline, a mensagem fica pendente no servidor e é
 
 O projeto implementa um serviço de mensagens E2EE com separação clara entre transporte seguro, identidade criptográfica e cifragem de ponta a ponta. O servidor assume o papel de intermediário do sistema e o conteúdo das mensagens privadas e de grupo é protegido antes de chegar a este.
 
-A combinação de STS, certificados, X3DH, one-time prekeys e cifragem autenticada permite suportar comunicação assíncrona, mensagens offline, contactos persistidos e grupos sem entregar ao servidor a capacidade de ler as conversas. 
+A combinação de STS, certificados, X3DH, one-time prekeys e cifragem autenticada permite suportar comunicação assíncrona, mensagens offline, contactos persistidos e grupos sem entregar ao servidor a capacidade de ler as conversas.

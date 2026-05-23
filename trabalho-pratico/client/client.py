@@ -36,11 +36,11 @@ from utils.packets import (
 )
 from utils.x3dh import X3DHManager
 import client.storage as storage
-from client.ui import ClientUIMixin
-from client.messaging import ClientMessagingMixin
+from client.ui import ClientUI
+from client.messaging import ClientMessaging
 
 
-class Client(ClientUIMixin, ClientMessagingMixin):
+class Client(ClientUI, ClientMessaging):
     def __init__(
         self,
         host: str = "127.0.0.1",
